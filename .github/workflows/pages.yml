@@ -23,7 +23,7 @@ jobs:
     runs-on: ubuntu-latest
     environment:
       name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
+      url: ${{ steps.url.outputs.page_url }}
     steps:
       - uses: actions/download-artifact@v8
         with:
@@ -36,5 +36,50 @@ jobs:
       - uses: actions/upload-pages-artifact@v5
         with:
           path: _site/
+      # The artifact list API is eventually consistent and can lag behind the
+      # upload; deploy-pages does not retry, so wait until the artifact is
+      # actually listed before deploying.
+      - name: Wait for the uploaded artifact to be listed
+        run: |
+          for attempt in $(seq 1 20); do
+            if names=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID}/artifacts" --jq '.artifacts[].name' 2>/dev/null) && grep -qx "github-pages" <<<"$names"; then
+              echo "Artifact github-pages is listed (attempt ${attempt}/20)."
+              exit 0
+            fi
+            echo "Attempt ${attempt}/20: artifact github-pages is not listed yet; retrying in 6s."
+            sleep 6
+          done
+          echo "::error::Artifact github-pages never appeared in the artifact list of run ${RUN_ID} after 20 attempts."
+          exit 1
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN_ID: ${{ github.run_id }}
+      # deploy-pages can still lose a race with the artifact API; retry a
+      # failed deployment before giving up so a transient lag stays green.
       - id: deployment
         uses: actions/deploy-pages@v5
+        continue-on-error: true
+      - name: Wait before deploy retry 1
+        if: steps.deployment.outcome == 'failure'
+        run: sleep 10
+      - id: deployment-retry-1
+        if: steps.deployment.outcome == 'failure'
+        uses: actions/deploy-pages@v5
+        continue-on-error: true
+      - name: Wait before deploy retry 2
+        if: steps.deployment.outcome == 'failure' && steps.deployment-retry-1.outcome == 'failure'
+        run: sleep 20
+      - id: deployment-retry-2
+        if: steps.deployment.outcome == 'failure' && steps.deployment-retry-1.outcome == 'failure'
+        uses: actions/deploy-pages@v5
+        continue-on-error: true
+      - name: Fail when every deployment attempt failed
+        if: always() && steps.deployment.outcome == 'failure' && steps.deployment-retry-1.outcome == 'failure' && steps.deployment-retry-2.outcome == 'failure'
+        run: |
+          echo "::error::actions/deploy-pages failed on all three attempts; see the logs above."
+          exit 1
+      - id: url
+        if: always()
+        run: |
+          page_url="${{ steps.deployment.outputs.page_url || steps.deployment-retry-1.outputs.page_url || steps.deployment-retry-2.outputs.page_url }}"
+          echo "page_url=${page_url}" >> "$GITHUB_OUTPUT"
