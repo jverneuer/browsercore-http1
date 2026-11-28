@@ -94,7 +94,7 @@ try {
 | `Http1ConnectionId` | branded type | Opaque connection identifier |
 | `CookieUrl` | interface | The URL subset (host/path/protocol) a `CookieInterceptor` matches and stores against |
 | `assertNever()` | function | Exhaustiveness check for discriminated-union switches |
-| `nodeRandomSource` | constant | Default `RandomSource` (backed by `node:crypto.randomBytes`) |
+| `nodeRandomSource` | constant | Default `RandomSource` (Web Crypto `getRandomValues`, via `@browsercore/transport`'s `createRandomSource`) |
 
 ## Connection death: typed errors, never a truncated body
 
@@ -189,7 +189,7 @@ a partially-received body:
 
 ```
 @browsercore/http1
-  └─ @browsercore/contracts
+  ├─ @browsercore/contracts
   └─ @browsercore/transport
 ```
 
