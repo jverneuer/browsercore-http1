@@ -13,7 +13,12 @@ import {
     type ParsedHeaders,
     ParsedHeadersImpl,
 } from "./types.js";
-import { InvalidResponseError, ChunkEncodingError, UnsupportedTransferEncodingError } from "./errors.js";
+import {
+    ConflictingContentLengthError,
+    InvalidResponseError,
+    ChunkEncodingError,
+    UnsupportedTransferEncodingError,
+} from "./errors.js";
 import { assertNever, decodeAscii, consumeTrailers } from "./utils.js";
 
 /** The start-line of an HTTP/1.1 message — discriminated by direction. */
@@ -66,7 +71,9 @@ export type TransferEncodingFraming =
  * because the last coding is what delimits the body. `chunked, chunked` is
  * rejected too: RFC 9112 §6.1 forbids applying chunked more than once, and
  * decoding a single layer would silently leave the inner chunk framing as
- * garbage bytes inside the body.
+ * garbage bytes inside the body. The `headerValue` is the JOINED multi-line
+ * field value (see {@link joinedTransferEncoding}), so duplicate lines count
+ * toward this decision exactly as a comma list on one line would.
  *
  * Consumed by `parseResponse` and by the connection's framing classifier —
  * both call this function, so they cannot disagree.
@@ -87,6 +94,76 @@ export function classifyTransferEncoding(headerValue: string | undefined): Trans
         return { kind: "chunked" };
     }
     return { kind: "unsupported", coding: headerValue.trim() };
+}
+
+/**
+ * The content-length framing decision for one response (RFC 9112 §6.3
+ * rule 4).
+ *
+ * Like {@link classifyTransferEncoding}, this is ONE decision consumed by
+ * both framing stages: duplicated `content-length` lines whose values do not
+ * agree on one non-negative decimal integer are a MUST-reject — resolving
+ * them by first-wins or last-wins luck slices the body with one number while
+ * the wire holds another, and the remainder lands in the keep-alive buffer
+ * for the next request.
+ */
+export type ContentLengthFraming =
+    /** No `content-length` header — close-delimiting frames the body. */
+    | { readonly kind: "absent" }
+    /** Every line agrees on one non-negative decimal byte count. */
+    | { readonly kind: "length"; readonly length: number }
+    /** The lines disagree (or a value is not a valid decimal length). */
+    | { readonly kind: "conflicting"; readonly values: readonly string[] };
+
+/**
+ * Decide how repeated `content-length` header values frame the body.
+ *
+ * Values are compared as DECIMAL numbers, so `5` and `05` agree (RFC 9112
+ * §6.3 rule 4 says "the same, decimal values"). A value that is not a
+ * non-negative integer (`abc`, `3.5`, `-1`) cannot delimit a body and makes
+ * the whole set conflicting. `values` are the verbatim (trimmed) header
+ * values across every `content-length` line — see
+ * {@link joinedContentLengthValues} for the parser side and
+ * `extractContentLengthValues` (connection-helpers) for the classifier side.
+ */
+export function classifyContentLength(values: readonly string[]): ContentLengthFraming {
+    if (values.length === 0) {
+        return { kind: "absent" };
+    }
+    const numbers = values.map(Number);
+    const length = numbers[0];
+    const agreed =
+        length !== undefined && numbers.every((n) => Number.isInteger(n) && n >= 0 && n === length);
+    if (agreed && length !== undefined) {
+        return { kind: "length", length };
+    }
+    return { kind: "conflicting", values };
+}
+
+/**
+ * The `transfer-encoding` field as ONE joined value over every line in the
+ * parsed header block (RFC 9112 §5.3 — a field's values may arrive on
+ * multiple lines). `getHeaderValues` sees ALL of them, so nothing hides
+ * behind the flat record's last-wins `get()` — two lines reading `chunked`
+ * then `gzip` must classify as `chunked, gzip` (unsupported), not as
+ * `chunked`. The classifier's byte-level extraction
+ * (`extractTransferEncoding`, connection-helpers) produces the same join, and
+ * both feed {@link classifyTransferEncoding} — one decision, one input shape.
+ */
+export function joinedTransferEncoding(headers: ParsedHeaders): string | undefined {
+    const values = headers.getHeaderValues("transfer-encoding").filter((value) => value !== "");
+    return values.length === 0 ? undefined : values.join(", ");
+}
+
+/**
+ * Every `content-length` value in the parsed header block, verbatim
+ * (trimmed), for {@link classifyContentLength} — the multi-value mirror of
+ * {@link joinedTransferEncoding} for the length decision (RFC 9112 §6.3
+ * rule 4). The classifier's byte-level extraction
+ * (`extractContentLengthValues`, connection-helpers) produces the same array.
+ */
+export function joinedContentLengthValues(headers: ParsedHeaders): string[] {
+    return headers.getHeaderValues("content-length").filter((value) => value !== "");
 }
 
 /**
@@ -168,15 +245,20 @@ export function serializeRequest(req: HttpRequest): Uint8Array {
  * Returns the parsed response plus the number of bytes consumed so the caller
  * can drain the buffer before the next message (keep-alive).
  *
- * The body's framing follows the shared `classifyTransferEncoding` decision —
- * the same one the connection's framing classifier applies — so a response
- * carrying both `transfer-encoding` and `content-length` is sliced chunked
- * (Transfer-Encoding overrides Content-Length, RFC 9112 §6.3) and a response
- * with a non-chunked final coding is rejected, never silently re-framed.
+ * The body's framing follows the shared `classifyTransferEncoding` and
+ * `classifyContentLength` decisions — the same ones the connection's framing
+ * classifier applies over the same joined multi-value extractions — so a
+ * response carrying both `transfer-encoding` and `content-length` is sliced
+ * chunked (Transfer-Encoding overrides Content-Length, RFC 9112 §6.3), a
+ * response with a non-chunked final coding is rejected, and duplicated
+ * `content-length` lines whose values disagree are rejected, never silently
+ * re-framed or resolved by first-wins/last-wins luck.
  *
  * @throws {InvalidResponseError} if the bytes cannot be parsed as a response.
  * @throws {UnsupportedTransferEncodingError} if the transfer-encoding's final
  *     coding is not chunked (unless `headerTerminated` skips body framing).
+ * @throws {ConflictingContentLengthError} if `content-length` values disagree
+ *     (unless `headerTerminated` skips body framing).
  */
 export function parseResponse(buf: Uint8Array, options?: ParseResponseOptions): ParseResponseResult {
     const text = decodeAscii(buf, 0, buf.length);
@@ -226,7 +308,7 @@ export function parseResponse(buf: Uint8Array, options?: ParseResponseOptions): 
         // terminated message's bytes here, so the remainder is empty.
         body = buf.slice(bodyStart);
     } else {
-        const transferFraming = classifyTransferEncoding(headers.get("transfer-encoding"));
+        const transferFraming = classifyTransferEncoding(joinedTransferEncoding(headers));
         switch (transferFraming.kind) {
             case "chunked":
                 // Chunked decoding is handled by parseChunkedEncoding — here we
@@ -236,10 +318,24 @@ export function parseResponse(buf: Uint8Array, options?: ParseResponseOptions): 
                 body = buf.slice(bodyStart);
                 break;
             case "absent": {
-                const contentLengthHeader = headers.get("content-length");
-                body = headers.has("content-length")
-                    ? buf.slice(bodyStart, bodyStart + Number(contentLengthHeader))
-                    : buf.slice(bodyStart);
+                const clFraming = classifyContentLength(joinedContentLengthValues(headers));
+                switch (clFraming.kind) {
+                    case "length":
+                        body = buf.slice(bodyStart, bodyStart + clFraming.length);
+                        break;
+                    case "conflicting":
+                        // The classifier consults the SAME decision over the
+                        // SAME joined values, so both stages reject together —
+                        // duplicated lengths are never resolved by first-wins
+                        // or last-wins luck (that disagreement sliced the body
+                        // short and left the remainder for the next request).
+                        throw new ConflictingContentLengthError(clFraming.values);
+                    case "absent":
+                        body = buf.slice(bodyStart);
+                        break;
+                    default:
+                        return assertNever(clFraming);
+                }
                 break;
             }
             case "unsupported":

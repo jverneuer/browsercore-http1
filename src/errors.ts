@@ -13,6 +13,7 @@ export type Http1ErrorKind =
     | "ContentEncodingError"
     | "ChunkEncodingError"
     | "UnsupportedTransferEncodingError"
+    | "ConflictingContentLengthError"
     | "ResponseTruncatedError"
     | "ConnectionClosedError"
     | "ConnectionClosingError"
@@ -102,16 +103,20 @@ export class ChunkEncodingError extends Http1Error {
  *
  * The framing classifier (connection.ts) and the response parser
  * (`parseResponse`) consult the SAME shared decision
- * (`classifyTransferEncoding`), so both stages reject together before any
- * body byte is consumed. The alternative — silently re-framing the message as
- * content-length or close-delimited — is exactly the mis-framing that makes a
- * keep-alive connection read the next response's bytes into this body. The
- * connection is left holding the un-parseable response at a frame boundary;
- * it is NOT safe for reuse (the exchange's outcome was discarded) — close it.
+ * (`classifyTransferEncoding`) over the SAME joined multi-value extraction
+ * (every `transfer-encoding` line, comma-joined), so both stages reject
+ * together before any body byte is consumed — a body split across header
+ * lines cannot hide one coding from the decision. The alternative — silently
+ * re-framing the message as content-length or close-delimited — is exactly
+ * the mis-framing that makes a keep-alive connection read the next
+ * response's bytes into this body, so the connection ABANDONS itself when
+ * this error is raised: it transitions to `closing` → `closed` with a
+ * `desynchronised` reason and every later `request()` rejects with
+ * `ConnectionClosingError` — the un-frameable bytes are never readable again.
  */
 export class UnsupportedTransferEncodingError extends Http1Error {
     public override readonly kind = "UnsupportedTransferEncodingError" as const;
-    /** The offending `transfer-encoding` field value, verbatim. */
+    /** The offending joined `transfer-encoding` field value, verbatim. */
     public readonly coding: string;
     public override readonly cause: Error | undefined;
 
@@ -119,6 +124,37 @@ export class UnsupportedTransferEncodingError extends Http1Error {
         super(`unsupported transfer-encoding: ${coding} — only a final chunked coding can be decoded (RFC 9112 §6.1)`, options);
         this.name = "UnsupportedTransferEncodingError";
         this.coding = coding;
+        this.cause = options?.cause;
+    }
+}
+
+/**
+ * Repeated `content-length` header values that do not agree on one decimal
+ * byte count (RFC 9112 §6.3 rule 4: such a message must be rejected), or a
+ * `content-length` value that is not a non-negative decimal integer at all
+ * and therefore cannot delimit a body.
+ *
+ * Both framing stages consult the same `classifyContentLength` decision over
+ * the same joined multi-value extraction, so duplicate lines with different
+ * numbers are never resolved by first-wins or last-wins luck — the previous
+ * behaviour sliced the body with one value and buffered the remainder for the
+ * next request. The message cannot be framed, so the connection ABANDONS
+ * itself when this error is raised (`desynchronised` close; later requests
+ * reject with `ConnectionClosingError`).
+ */
+export class ConflictingContentLengthError extends Http1Error {
+    public override readonly kind = "ConflictingContentLengthError" as const;
+    /** The `content-length` values as received, verbatim (trimmed). */
+    public readonly values: readonly string[];
+    public override readonly cause: Error | undefined;
+
+    constructor(values: readonly string[], options?: { cause?: Error }) {
+        super(
+            `conflicting content-length values (${values.join(", ")}) — RFC 9112 §6.3 rule 4 requires rejecting the message`,
+            options,
+        );
+        this.name = "ConflictingContentLengthError";
+        this.values = values;
         this.cause = options?.cause;
     }
 }
@@ -246,8 +282,12 @@ export class ConnectionClosingError extends Http1Error {
  * to another protocol implementation, and skipping the 101 as an interim
  * response would hang the request waiting for a second final response this
  * protocol can never receive. The 101 header block is left unconsumed in the
- * connection buffer (a frame boundary), and any upgraded-protocol bytes the
- * remote sends follow it — the connection is NOT safe for reuse; close it.
+ * connection buffer, and any upgraded-protocol bytes the remote sends follow
+ * it — so the connection ABANDONS itself when this error is raised: it
+ * transitions to `closing` → `closed` with a `desynchronised` reason, the
+ * transport is closed underneath, and every later `request()` rejects with
+ * `ConnectionClosingError`. The upgraded stream can never be mis-delivered
+ * to a later request.
  */
 export class SwitchingProtocolsError extends Http1Error {
     public override readonly kind = "SwitchingProtocolsError" as const;
@@ -273,10 +313,12 @@ export class SwitchingProtocolsError extends Http1Error {
  * forever.
  *
  * The offending (limit+1)-th interim response is left UNCONSUMED in the
- * connection buffer, so the connection stays frame-synced but
- * response-desynchronized: the exchange's final response may still arrive and
- * would be delivered to whichever request reads next. The connection must be
- * closed, not reused.
+ * connection buffer and the exchange's final response may still arrive after
+ * it — bytes no later request may be allowed to read — so the connection
+ * ABANDONS itself when this error is raised: it transitions to `closing` →
+ * `closed` with a `desynchronised` reason, the transport is closed
+ * underneath, and every later `request()` rejects with
+ * `ConnectionClosingError`.
  */
 export class TooManyInformationalResponsesError extends Http1Error {
     public override readonly kind = "TooManyInformationalResponsesError" as const;
@@ -306,10 +348,12 @@ export class TooManyInformationalResponsesError extends Http1Error {
  * (matchable via `kind` like every failure in this package) and the hook's own
  * error is preserved as `cause` — the same pattern a failed
  * `transport.write()` takes (`ConnectionClosedError` with `cause`). The
- * interim response was already drained exactly, so the connection remains
- * frame-synced, but the exchange's final response may still arrive on it and
- * would be mis-delivered to a later request — close the connection instead of
- * reusing it.
+ * interim response was already drained exactly, but the exchange's final
+ * response may still arrive on the connection and would be mis-delivered to
+ * whichever request reads next — so the connection ABANDONS itself when this
+ * error is raised: it transitions to `closing` → `closed` with a
+ * `desynchronised` reason and every later `request()` rejects with
+ * `ConnectionClosingError`.
  */
 export class InformationalResponseHookError extends Http1Error {
     public override readonly kind = "InformationalResponseHookError" as const;

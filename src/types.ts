@@ -119,7 +119,9 @@ export interface HttpRequest {
      * interim responses are skipped silently — behaviour is identical
      * otherwise. A throwing hook rejects the request with
      * `InformationalResponseHookError` (the hook's error preserved as
-     * `cause`).
+     * `cause`) and abandons the connection with a `desynchronised` close —
+     * the exchange's final response would otherwise be mis-delivered to a
+     * later request.
      */
     readonly onInformationalResponse?: InformationalResponseHook;
 }
@@ -266,7 +268,19 @@ export type Http1CloseReason =
     | { readonly kind: "client_close" }
     | { readonly kind: "remote_close" }
     | { readonly kind: "error"; readonly error: Error }
-    | { readonly kind: "redirect_jump"; readonly to: string };
+    | { readonly kind: "redirect_jump"; readonly to: string }
+    /**
+     * The connection abandoned itself after a framing outcome that leaves the
+     * byte stream at an unknown message boundary (unsupported
+     * transfer-encoding, conflicting content-length, `101 Switching
+     * Protocols`, too many interim responses, a throwing
+     * `onInformationalResponse` hook). The poisoned exchange's remaining
+     * bytes can never be reconciled with the request stream, so the
+     * connection goes terminal instead of handing them to a later request —
+     * the `error` field carries the typed outcome that caused the
+     * abandonment.
+     */
+    | { readonly kind: "desynchronised"; readonly error: Error };
 
 /** Lifecycle state of an HTTP/1.1 connection. */
 export type Http1ConnectionState =
@@ -289,6 +303,14 @@ export interface Http1Connection {
      * one (RFC 9110 §15.3) are drained, optionally reported via
      * `HttpRequest.onInformationalResponse`, and skipped — except `101
      * Switching Protocols`, which rejects with `SwitchingProtocolsError`.
+     *
+     * Outcomes that leave the byte stream at an unknown message boundary —
+     * `SwitchingProtocolsError`, `TooManyInformationalResponsesError`,
+     * `InformationalResponseHookError`, `UnsupportedTransferEncodingError`,
+     * `ConflictingContentLengthError` — also abandon the connection: it
+     * transitions to `closing` → `closed` with a `desynchronised` reason and
+     * every later `request()` rejects, so the poisoned exchange's bytes are
+     * never delivered to a later request.
      */
     request(req: HttpRequest): Promise<HttpResponse>;
 

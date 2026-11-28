@@ -58,6 +58,8 @@ try {
 | `parseResponse()` | function | Wire bytes → response + bytes consumed |
 | `classifyTransferEncoding()` | function | The one transfer-encoding framing decision shared by the framing classifier and `parseResponse` |
 | `TransferEncodingFraming` | type | Discriminated result of `classifyTransferEncoding()` (`absent` / `chunked` / `unsupported` with the offending coding) |
+| `classifyContentLength()` | function | The one content-length framing decision (RFC 9112 §6.3 rule 4) shared by both framing stages |
+| `ContentLengthFraming` | type | Discriminated result of `classifyContentLength()` (`absent` / `length` / `conflicting` with the offending values) |
 | `parseChunkedEncoding()` | function | Decode a chunked body stream |
 | `decompressBody()` | function | Decode a `content-encoding` body |
 | `followRedirects()` | function | Standalone redirect-following helper |
@@ -73,6 +75,7 @@ try {
 | `SwitchingProtocolsError` | class | `101 Switching Protocols` received — an upgraded protocol would own the connection |
 | `TooManyInformationalResponsesError` | class | More than 10 interim (1xx) responses in a row before the final response |
 | `InformationalResponseHookError` | class | The request's `onInformationalResponse` hook threw (hook's error preserved as `cause`) |
+| `ConflictingContentLengthError` | class | `content-length` lines disagreeing on the byte count (RFC 9112 §6.3 rule 4) |
 
 ## Connection death: typed errors, never a truncated body (0.2.8)
 
@@ -114,12 +117,9 @@ a partially-received body:
   `request()` resolves with the FINAL response only. Resolving with the
   interim — the previous behaviour — left the real response buffered for the
   NEXT request on the keep-alive connection: a response mix-up. More than 10
-  interim responses in a row reject with `TooManyInformationalResponsesError`;
-  the offending interim response is left unconsumed at a frame boundary and
-  the connection must be closed rather than reused (the exchange's final
-  response would be mis-delivered to whichever request reads next). `101
-  Switching Protocols` is a FINAL response that hands the byte stream to an
-  upgraded protocol this client cannot honor, so it rejects with
+  interim responses in a row reject with `TooManyInformationalResponsesError`.
+  `101 Switching Protocols` is a FINAL response that hands the byte stream to
+  an upgraded protocol this client cannot honor, so it rejects with
   `SwitchingProtocolsError` instead of being skipped.
 - **`onInformationalResponse` hook**: requests may carry
   `onInformationalResponse?: (statusCode, headers) => void`. It is invoked
@@ -128,20 +128,39 @@ a partially-received body:
   while the real response is still in flight). When absent, behaviour is
   identical. A throwing hook rejects the request with
   `InformationalResponseHookError`, the hook's error preserved as `cause`
-  (the same wrapper pattern as a failed `transport.write()`); the interim
-  response is drained before the hook runs, so the buffer stays frame-synced —
-  but the connection must still be closed rather than reused.
+  (the same wrapper pattern as a failed `transport.write()`).
+- **Desynchronising outcomes close the connection**: `SwitchingProtocolsError`,
+  `TooManyInformationalResponsesError`, `InformationalResponseHookError`,
+  `UnsupportedTransferEncodingError` and `ConflictingContentLengthError` all
+  leave the byte stream at an unknown message boundary — the poisoned
+  exchange's remaining bytes would otherwise be handed to whichever request
+  reads next (the next request used to RESOLVE with the previous exchange's
+  final response). The connection therefore abandons itself: it transitions to
+  `closed` with a `desynchronised` close reason carrying the triggering error,
+  the transport is closed underneath, and every later `request()` rejects
+  (naming the `desynchronised` reason) without anything being written.
 - **Transfer-Encoding overrides Content-Length** (RFC 9112 §6.3 rule 3): the
   framing classifier and `parseResponse` share ONE decision
-  (`classifyTransferEncoding()`), so a response carrying both headers is
-  framed chunked AND decoded chunked — previously the classifier cut the body
-  at `content-length` while the parser decoded chunked, corrupting keep-alive
-  framing in both directions. A `transfer-encoding` whose final coding is not
-  `chunked` (e.g. `gzip`, or `chunked` applied more than once) rejects with
+  (`classifyTransferEncoding()`) over ONE joined multi-value extraction —
+  every `transfer-encoding` header line, comma-joined (RFC 9112 §5.3), so a
+  value split or duplicated across lines cannot read differently at each
+  stage. A response carrying both headers is framed chunked AND decoded
+  chunked — previously the classifier cut the body at `content-length` while
+  the parser decoded chunked, corrupting keep-alive framing in both
+  directions. A `transfer-encoding` whose final coding is not `chunked`
+  (e.g. `gzip`, or `chunked` applied more than once) rejects with
   `UnsupportedTransferEncodingError` before any body byte is consumed — never
   silently re-framed as content-length or close-delimited. HEAD/1xx/204/304
   responses are header-terminated, so lying framing headers there (including a
   hostile `transfer-encoding: gzip`) never trigger the rejection.
+- **Conflicting Content-Length is rejected** (RFC 9112 §6.3 rule 4): both
+  stages run `classifyContentLength()` over every `content-length` line —
+  lines whose values disagree on one decimal byte count (or a value that is
+  not a non-negative integer) reject with `ConflictingContentLengthError`.
+  Previously the classifier took the first value while the parser took the
+  last: the body was sliced with one number and the remainder stayed in the
+  keep-alive buffer. Duplicates agreeing on the same decimal value (`5` and
+  `05`) remain legal.
 - **`ConnectionClosedError.bytesReceived` counts only bytes toward the FINAL
   response**: interim responses drained before it are excluded, so `0` still
   means "the final response never started" even when interim traffic had

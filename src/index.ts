@@ -9,6 +9,7 @@ export { connectHttp1, Http1ConnectionImpl } from "./connection.js";
 
 export {
     ChunkEncodingError,
+    ConflictingContentLengthError,
     ConnectionClosedError,
     ConnectionClosingError,
     ContentEncodingError,
@@ -26,11 +27,13 @@ export {
 export { type ResponseTruncation } from "./errors.js";
 
 export {
+    classifyContentLength,
     classifyTransferEncoding,
     formatHeaderName,
     parseChunkedEncoding,
     parseResponse,
     serializeRequest,
+    type ContentLengthFraming,
     type Headers,
     type ParseResponseOptions,
     type ParseResponseResult,

@@ -3,14 +3,15 @@ import { FakeTransportBase } from "./test-helpers.js";
 import { connectHttp1 } from "../src/connection.js";
 import {
     ConnectionClosedError,
+    ConflictingContentLengthError,
     InformationalResponseHookError,
     InvalidResponseError,
     SwitchingProtocolsError,
     TooManyInformationalResponsesError,
     UnsupportedTransferEncodingError,
 } from "../src/errors.js";
-import { classifyTransferEncoding, parseResponse } from "../src/message.js";
-import type { HttpResponse, InformationalResponseHook, HttpRequest } from "../src/types.js";
+import { classifyContentLength, classifyTransferEncoding, parseResponse } from "../src/message.js";
+import type { Http1Connection, HttpResponse, InformationalResponseHook, HttpRequest } from "../src/types.js";
 
 /**
  * Interim (1xx) response skipping and Transfer-Encoding-overrides-Content-Length
@@ -23,6 +24,12 @@ import type { HttpResponse, InformationalResponseHook, HttpRequest } from "../sr
  * - A `103 Early Hints` / `100 Continue` interim response was resolved as if
  *   it were the final response, leaving the real final response buffered for
  *   the NEXT request on the keep-alive connection — a response mix-up.
+ *
+ * The outcomes that leave the stream mid-message (unsupported transfer-
+ * encoding, conflicting content-length, `101`, too many interims, a throwing
+ * hook) now ABANDON the connection: it goes terminal (`closed` with a
+ * `desynchronised` reason) so the poisoned bytes can never be delivered to a
+ * later request. `expectAbandoned` pins that on every such test.
  *
  * Every test drives the REAL Http1ConnectionImpl through `request()` with a
  * hand-driven fake transport emitting real `data`/`close` events; every await
@@ -38,6 +45,8 @@ import type { HttpResponse, InformationalResponseHook, HttpRequest } from "../sr
  */
 class HandTransport extends FakeTransportBase {
     public readonly written: Uint8Array[] = [];
+    /** How many reads the connection has been given — one per `pushData`. */
+    private readsGiven = 0;
 
     public constructor() {
         super("hand");
@@ -47,9 +56,15 @@ class HandTransport extends FakeTransportBase {
         this.written.push(data);
     }
 
-    /** Emit a `data` event synchronously, as a real socket would. */
+    /** Emit a `data` event synchronously — one transport read delivered. */
     public pushData(chunk: Uint8Array): void {
+        this.readsGiven += 1;
         this.events.emit("data", chunk);
+    }
+
+    /** Transport reads performed so far (each `pushData` delivers one `data` event). */
+    public get reads(): number {
+        return this.readsGiven;
     }
 
     /** Emit a `close` event without going through the graceful close handshake. */
@@ -118,6 +133,28 @@ async function rejectionOf(pending: Promise<unknown>): Promise<Error> {
     );
 }
 
+/**
+ * Pin the abandonment contract shared by every desynchronising outcome
+ * (unsupported transfer-encoding, conflicting content-length, `101`, too many
+ * interims, a throwing hook): the connection went terminal, a following
+ * `request()` is REFUSED (naming the `desynchronised` reason) without
+ * anything being written, and no stray bytes of the poisoned exchange can be
+ * delivered to any later request — because no later request is ever served.
+ *
+ * Before the abandonment fix, the follow-up request here RESOLVED with the
+ * poisoned exchange's own final response.
+ */
+async function expectAbandoned(
+    conn: Http1Connection,
+    transport: HandTransport,
+    writtenSoFar: number,
+): Promise<void> {
+    expect(conn.state.state).toBe("closed");
+    const laterError = await rejectionOf(conn.request(getReq("/after-desync")));
+    expect(laterError.message).toContain("desynchronised");
+    expect(transport.written.length).toBe(writtenSoFar);
+}
+
 describe("classifyTransferEncoding — the one transfer-encoding framing decision", () => {
     it("is absent when no transfer-encoding header exists", () => {
         expect(classifyTransferEncoding(undefined)).toEqual({ kind: "absent" });
@@ -150,6 +187,105 @@ describe("classifyTransferEncoding — the one transfer-encoding framing decisio
             coding: "chunked, chunked",
         });
     });
+});
+
+describe("classifyContentLength — the one content-length framing decision", () => {
+    it("is absent when no content-length values exist", () => {
+        expect(classifyContentLength([])).toEqual({ kind: "absent" });
+    });
+
+    it("accepts a single valid decimal length", () => {
+        expect(classifyContentLength(["5"])).toEqual({ kind: "length", length: 5 });
+    });
+
+    it("accepts duplicates that agree on the same decimal value — `5` and `05` are equal", () => {
+        // RFC 9112 §6.3 rule 4: "the same, decimal values" — comparison is
+        // numeric, so zero-padded duplicates are legal.
+        expect(classifyContentLength(["5", "5"])).toEqual({ kind: "length", length: 5 });
+        expect(classifyContentLength(["5", "05"])).toEqual({ kind: "length", length: 5 });
+    });
+
+    it("rejects duplicates that disagree on the byte count", () => {
+        // The adversarial probe: two lines, two numbers — first-wins and
+        // last-wins each slice a different body.
+        expect(classifyContentLength(["5", "3"])).toEqual({
+            kind: "conflicting",
+            values: ["5", "3"],
+        });
+    });
+
+    it("rejects values that are not non-negative decimal integers at all", () => {
+        // A value that cannot delimit a body (`abc`, a fraction, a negative
+        // number) makes the set unframeable even when it is the only line.
+        expect(classifyContentLength(["abc"]).kind).toBe("conflicting");
+        expect(classifyContentLength(["3.5"]).kind).toBe("conflicting");
+        expect(classifyContentLength(["-1"]).kind).toBe("conflicting");
+    });
+});
+
+describe("conflicting content-length values (RFC 9112 §6.3 rule 4)", () => {
+    it("(parser) rejects duplicate content-length lines with different values", () => {
+        const raw = "HTTP/1.1 200 OK\r\ncontent-length: 5\r\ncontent-length: 3\r\n\r\nhello";
+        let caught: unknown;
+        try {
+            parseResponse(enc(raw));
+        } catch (cause: unknown) {
+            caught = cause;
+        }
+        expect(caught).toBeInstanceOf(ConflictingContentLengthError);
+        expect((caught as ConflictingContentLengthError).values).toEqual(["5", "3"]);
+        expect((caught as ConflictingContentLengthError).message).toContain("5, 3");
+    });
+
+    it("rejects duplicated content-length at the connection and abandons it", async () => {
+        // The review probe: the old classifier took the first value while the
+        // parser took the last — the body was sliced to 3 bytes and "lo" was
+        // left buffered for the next request, which then failed. Both stages
+        // now reject together over the same joined values, and the poisoned
+        // message can never reach a later request.
+        const transport = new HandTransport();
+        const conn = await connectHttp1({ transport });
+        const pending = conn.request(getReq());
+        const rejection = rejectionOf(pending);
+        await flush();
+
+        transport.pushData(enc("HTTP/1.1 200 OK\r\ncontent-length: 5\r\ncontent-length: 3\r\n\r\nhello"));
+        await flush();
+
+        const error = await rejection;
+        expect(error).toBeInstanceOf(ConflictingContentLengthError);
+        const conflicting = error as ConflictingContentLengthError;
+        expect(conflicting.kind).toBe("ConflictingContentLengthError");
+        expect(conflicting.values).toEqual(["5", "3"]);
+        expect(error.message).toContain("content-length");
+        await expectAbandoned(conn, transport, 1);
+        await conn.close();
+    }, 2000);
+
+    it("accepts duplicate content-length lines with the same decimal value", async () => {
+        // Same decimal value across two lines is legal (RFC 9112 §6.3 rule 4)
+        // and must not trip the rejection: body framed once, five bytes.
+        const transport = new HandTransport();
+        const conn = await connectHttp1({ transport });
+        const first = conn.request(getReq("/a"));
+        await flush();
+
+        transport.pushData(enc("HTTP/1.1 200 OK\r\ncontent-length: 5\r\ncontent-length: 05\r\n\r\nhello"));
+        await flush();
+
+        const response = await first;
+        expect(response.statusCode).toBe(200);
+        expect(dec(response.body)).toBe("hello");
+
+        // Frame-sync preserved: the next request gets its own response.
+        const second = conn.request(getReq("/b"));
+        await flush();
+        transport.pushData(FINAL_CREATED);
+        await flush();
+        expect(dec((await second).body)).toBe("new");
+        expect(transport.written.length).toBe(2);
+        await conn.close();
+    }, 2000);
 });
 
 describe("parser agreement — parseResponse consults the same decision", () => {
@@ -243,23 +379,37 @@ describe("Transfer-Encoding overrides Content-Length (RFC 9112 §6.3)", () => {
         await conn.close();
     }, 2000);
 
-    it("(b) rejects a `transfer-encoding: gzip` response with the typed unsupported error", async () => {
+    it("(b) rejects a `transfer-encoding: gzip` response at framing time, before any body byte is read", async () => {
         const transport = new HandTransport();
         const conn = await connectHttp1({ transport });
-        const pending = conn.request(getReq());
-        // The rejection handler attaches BEFORE the triggering push — the
-        // typed rejection fires synchronously with the data event, and an
-        // unattached handler would surface as an unhandled rejection noise.
+        // `settled` flips as soon as the request settles — the framing stage
+        // must reject on the FIRST read, long before any close arrives.
+        let settled = false;
+        const pending = conn.request(getReq()).then(
+            (response: HttpResponse): HttpResponse => {
+                settled = true;
+                return response;
+            },
+            (cause: unknown): never => {
+                settled = true;
+                throw cause;
+            },
+        );
         const rejection = rejectionOf(pending);
         await flush();
 
-        transport.pushData(enc("HTTP/1.1 200 OK\r\ntransfer-encoding: gzip\r\n\r\n0123456789"));
+        // Headers ONLY: the classifier decides with zero body bytes on the
+        // wire and zero prior reads.
+        transport.pushData(enc("HTTP/1.1 200 OK\r\ntransfer-encoding: gzip\r\n\r\n"));
         await flush();
-        // With the fix the rejection already happened at framing time (before
-        // any body byte was consumed); the close only guarantees the pre-fix
-        // close-delimited fallback would RESOLVE, making this test fail
-        // against the old behaviour instead of hanging on it.
-        transport.closeRemote();
+
+        // The CLASSIFIER rejected: settled after exactly ONE transport read.
+        // This is the stage discriminator — if only the parser rejected (the
+        // classifier's unsupported arm mutated back into a close-delimited
+        // fallback), the request would still be waiting here and `reads` would
+        // only grow as more data is pushed.
+        expect(settled).toBe(true);
+        expect(transport.reads).toBe(1);
 
         const error = await rejection;
         expect(error).toBeInstanceOf(UnsupportedTransferEncodingError);
@@ -268,6 +418,28 @@ describe("Transfer-Encoding overrides Content-Length (RFC 9112 §6.3)", () => {
         expect(unsupported.coding).toBe("gzip");
         expect(error.message).toContain("transfer-encoding");
         expect(error.message).toContain("gzip");
+        await expectAbandoned(conn, transport, 1);
+        await conn.close();
+    }, 2000);
+
+    it("(b2) the gzip rejection also holds end-to-end when body bytes precede the close", async () => {
+        // Stage-agreement companion to (b): with the full message on the wire
+        // and a close arriving, the response must still reject typed — never
+        // resolve as a close-delimited body of raw bytes (the old fallback).
+        const transport = new HandTransport();
+        const conn = await connectHttp1({ transport });
+        const pending = conn.request(getReq());
+        const rejection = rejectionOf(pending);
+        await flush();
+
+        transport.pushData(enc("HTTP/1.1 200 OK\r\ntransfer-encoding: gzip\r\n\r\n0123456789"));
+        await flush();
+        transport.closeRemote();
+
+        const error = await rejection;
+        expect(error).toBeInstanceOf(UnsupportedTransferEncodingError);
+        expect((error as UnsupportedTransferEncodingError).coding).toBe("gzip");
+        await expectAbandoned(conn, transport, 1);
         await conn.close();
     }, 2000);
 
@@ -285,6 +457,83 @@ describe("Transfer-Encoding overrides Content-Length (RFC 9112 §6.3)", () => {
         const error = await rejection;
         expect(error).toBeInstanceOf(UnsupportedTransferEncodingError);
         expect((error as UnsupportedTransferEncodingError).coding).toBe("chunked, gzip");
+        await expectAbandoned(conn, transport, 1);
+        await conn.close();
+    }, 2000);
+
+    it("rejects `transfer-encoding: chunked` duplicated across two header lines", async () => {
+        // RFC 9112 §5.3 lets a field's values arrive on separate lines; the
+        // joined view sees "chunked, chunked" — chunked applied more than
+        // once, which RFC 9112 §6.1 forbids. First-line-only extraction used
+        // to frame this chunked and decode a SINGLE layer, leaving the inner
+        // chunk framing as garbage bytes inside the body.
+        const transport = new HandTransport();
+        const conn = await connectHttp1({ transport });
+        const pending = conn.request(getReq());
+        const rejection = rejectionOf(pending);
+        await flush();
+
+        transport.pushData(
+            enc("HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\ntransfer-encoding: chunked\r\n\r\n7\r\nbrowser"),
+        );
+        await flush();
+
+        const error = await rejection;
+        expect(error).toBeInstanceOf(UnsupportedTransferEncodingError);
+        expect((error as UnsupportedTransferEncodingError).coding).toBe("chunked, chunked");
+        await expectAbandoned(conn, transport, 1);
+        await conn.close();
+    }, 2000);
+
+    it("rejects `transfer-encoding: chunked` + `transfer-encoding: gzip` lines — the join sees both", async () => {
+        // Last-wins and first-wins views each hide one of the two lines and
+        // would feed DIFFERENT values to the same decision; only the joined
+        // view ("chunked, gzip") classifies it correctly as unsupported.
+        const transport = new HandTransport();
+        const conn = await connectHttp1({ transport });
+        const pending = conn.request(getReq());
+        const rejection = rejectionOf(pending);
+        await flush();
+
+        transport.pushData(
+            enc("HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\ntransfer-encoding: gzip\r\n\r\njunk"),
+        );
+        await flush();
+
+        const error = await rejection;
+        expect(error).toBeInstanceOf(UnsupportedTransferEncodingError);
+        expect((error as UnsupportedTransferEncodingError).coding).toBe("chunked, gzip");
+        await expectAbandoned(conn, transport, 1);
+        await conn.close();
+    }, 2000);
+
+    it("joins `gzip` + `chunked` lines into legitimate chunked framing", async () => {
+        // The same value split across two lines is legal (RFC 9112 §5.3): the
+        // joined "gzip, chunked" has chunked as the FINAL coding, so the
+        // message is framed — and decoded — chunked.
+        const transport = new HandTransport();
+        const conn = await connectHttp1({ transport });
+        const first = conn.request(getReq("/a"));
+        await flush();
+
+        transport.pushData(
+            enc(
+                "HTTP/1.1 200 OK\r\ntransfer-encoding: gzip\r\ntransfer-encoding: chunked\r\n\r\n7\r\nbrowser\r\n4\r\ncore\r\n0\r\n\r\n",
+            ),
+        );
+        await flush();
+
+        const response = await first;
+        expect(response.statusCode).toBe(200);
+        expect(dec(response.body)).toBe("browsercore");
+
+        // Frame-sync preserved for the next request on the connection.
+        const second = conn.request(getReq("/b"));
+        await flush();
+        transport.pushData(FINAL_CREATED);
+        await flush();
+        expect(dec((await second).body)).toBe("new");
+        expect(transport.written.length).toBe(2);
         await conn.close();
     }, 2000);
 });
@@ -357,10 +606,13 @@ describe("interim (1xx) responses are consumed and skipped (RFC 9110 §15.3)", (
         expect(switching.kind).toBe("SwitchingProtocolsError");
         expect(switching.statusCode).toBe(101);
         expect(error.message).toContain("101");
+        // The 101 header block (and any upgraded-protocol bytes behind it) are
+        // poison — the abandoned connection must never hand them to a request.
+        await expectAbandoned(conn, transport, 1);
         await conn.close();
     }, 2000);
 
-    it("(f) rejects the 11th consecutive interim response and leaves a frame boundary, not a torn message", async () => {
+    it("(f) rejects the 11th consecutive interim response and abandons the connection", async () => {
         const transport = new HandTransport();
         const conn = await connectHttp1({ transport });
         const pending = conn.request(getReq());
@@ -379,20 +631,23 @@ describe("interim (1xx) responses are consumed and skipped (RFC 9110 §15.3)", (
         expect(tooMany.received).toBe(11);
         expect(error.message).toContain("limit of 10");
 
-        // Documented post-error state: the first 10 interims were drained,
-        // the 11th was left UNCONSUMED at a frame boundary (never half-read),
-        // and the final response follows it in the buffer. The connection is
-        // therefore response-desynchronized — a later request drains the
-        // orphaned interim and is handed the PREVIOUS exchange's final
-        // response, which is precisely why the connection must be closed
-        // instead of reused. The assertion below proves the frame boundary
-        // (a complete message, not torn bytes), not that reuse is legitimate.
-        const later = conn.request(getReq("/later"));
+        // The 11th interim response and the final response behind it are
+        // poison: before the abandonment fix the NEXT request here silently
+        // RESOLVED with this exchange's own `200 "ok"` — exactly the response
+        // mix-up the interim-skip work exists to remove. Now the connection is
+        // terminal and refuses everything without writing a byte.
+        await expectAbandoned(conn, transport, 1);
+
+        // The terminal state persists after the transport close settles and
+        // carries the desynchronised reason with the triggering error.
         await flush();
-        const orphaned = await later;
-        expect(orphaned.statusCode).toBe(200);
-        expect(dec(orphaned.body)).toBe("ok");
-        await conn.close();
+        expect(conn.state).toEqual({
+            state: "closed",
+            reason: { kind: "desynchronised", error: tooMany },
+        });
+        const refusedAgain = await rejectionOf(conn.request(getReq("/again")));
+        expect(refusedAgain.message).toContain("desynchronised");
+        expect(transport.written.length).toBe(1);
     }, 2000);
 
     it("still resolves a 204 final response after an interim response", async () => {
@@ -411,6 +666,35 @@ describe("interim (1xx) responses are consumed and skipped (RFC 9110 §15.3)", (
         expect(response.body.length).toBe(0);
         expect(conn.state).toEqual({ state: "idle" });
         await conn.close();
+    }, 2000);
+
+    it("abandons even when the transport refuses to close", async () => {
+        // A hostile transport whose close() rejects must not resurrect the
+        // poisoned connection: the abandonment is already terminal before the
+        // close is even attempted.
+        class RefusingCloseTransport extends HandTransport {
+            public override async close(): Promise<void> {
+                return Promise.reject(new Error("transport refuses"));
+            }
+        }
+        const transport = new RefusingCloseTransport();
+        const conn = await connectHttp1({ transport });
+        const pending = conn.request(getReq());
+        const rejection = rejectionOf(pending);
+        await flush();
+
+        transport.pushData(enc("HTTP/1.1 200 OK\r\ntransfer-encoding: gzip\r\n\r\njunk"));
+        await flush();
+
+        const error = await rejection;
+        expect(error).toBeInstanceOf(UnsupportedTransferEncodingError);
+        expect(conn.state).toEqual({
+            state: "closed",
+            reason: { kind: "desynchronised", error },
+        });
+        const laterError = await rejectionOf(conn.request(getReq("/after")));
+        expect(laterError.message).toContain("desynchronised");
+        expect(transport.written.length).toBe(1);
     }, 2000);
 
     it("(j) consumes an interim response split across several partial data chunks", async () => {
@@ -501,9 +785,18 @@ describe("onInformationalResponse hook", () => {
         expect(hookError.statusCode).toBe(103);
         expect(hookError.cause).toBe(hookFailure);
         expect(error.message).toContain("onInformationalResponse hook");
-        // The interim response was drained exactly before the hook ran, so the
-        // buffer is frame-synced — but the exchange's final response may still
-        // arrive, so the connection is closed rather than reused.
+        // The interim response was drained exactly before the hook ran, but
+        // the exchange's final response may still arrive — before the
+        // abandonment fix it WAS delivered, to the next request.
+        await expectAbandoned(conn, transport, 1);
+
+        // The late final response lands on the abandoned connection: it must
+        // never be delivered to any request.
+        transport.pushData(FINAL_OK);
+        await flush();
+        const refusedAgain = await rejectionOf(conn.request(getReq("/again")));
+        expect(refusedAgain.message).toContain("desynchronised");
+        expect(transport.written.length).toBe(1);
         await conn.close();
     }, 2000);
 

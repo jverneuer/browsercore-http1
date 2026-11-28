@@ -28,28 +28,71 @@ export function findHeaderEnd(buf: Uint8Array): number {
     return -1;
 }
 
-/** Extract the `content-length` header value, or `undefined` if absent. */
-export function extractContentLength(headerText: string): number | undefined {
-    const match = /(?:^|\n)content-length:\s*(\d+)\r?/iu.exec(headerText);
-    if (match === null) {
-        return undefined;
+/**
+ * Extract EVERY `content-length` header value from a header block, verbatim
+ * (trimmed), in wire order — the raw strings the shared
+ * `classifyContentLength` decision (message.ts) interprets.
+ *
+ * A global scan is required, not first-wins: RFC 9112 §6.3 rule 4 makes
+ * duplicated `content-length` lines with differing values a MUST-reject, and
+ * a first-line-only view would hide exactly the second line that conflicts.
+ * The parser derives the same array from `getHeaderValues`, so both framing
+ * stages decide on identical input.
+ */
+export function extractContentLengthValues(headerText: string): string[] {
+    const values: string[] = [];
+    const pattern = /(?:^|\n)content-length:[ \t]*([^\r\n]+)/giu;
+    let match = pattern.exec(headerText);
+    while (match !== null) {
+        const value = match[1];
+        if (value !== undefined) {
+            values.push(value.trim());
+        }
+        match = pattern.exec(headerText);
     }
-    const value = match[1];
-    return value === undefined ? undefined : Number(value);
+    return values;
 }
 
 /**
- * Extract the raw `transfer-encoding` field value from a header block, or
- * `undefined` if absent. The value is NOT interpreted here — it is handed to
- * `classifyTransferEncoding` (message.ts), the single framing decision, so
- * this extraction cannot grow its own notion of what a TE value means.
+ * Extract the `content-length` framing length, or `undefined` if absent (or
+ * not a valid non-negative decimal integer). A thin convenience over
+ * {@link extractContentLengthValues} for callers that only want the number —
+ * the framing decision itself lives in `classifyContentLength` (message.ts).
+ */
+export function extractContentLength(headerText: string): number | undefined {
+    const values = extractContentLengthValues(headerText);
+    const first = values[0];
+    if (first === undefined) {
+        return undefined;
+    }
+    const length = Number(first);
+    return Number.isInteger(length) && length >= 0 ? length : undefined;
+}
+
+/**
+ * Extract the `transfer-encoding` field as ONE joined value over EVERY
+ * `transfer-encoding` line (RFC 9112 §5.3 — a field's values may arrive on
+ * multiple lines), or `undefined` if the header is absent.
+ *
+ * The join mirrors what `parseResponse` derives from the parsed multi-value
+ * view, so the classifier and the parser hand `classifyTransferEncoding` the
+ * IDENTICAL string — a first-line-only view here would let
+ * `transfer-encoding: chunked` followed by `transfer-encoding: gzip` decode
+ * one layer of a two-layer framing. The value is not interpreted here; it is
+ * handed to the single framing decision (message.ts).
  */
 export function extractTransferEncoding(headerText: string): string | undefined {
-    const match = /(?:^|\n)transfer-encoding:\s*([^\r\n]+)/iu.exec(headerText);
-    // The value is handed to classifyTransferEncoding uninterpreted; when the
-    // regex matches, group 1 participated (`[^\r\n]+` needs at least one
-    // char), so the index signature's `string | undefined` IS the contract.
-    return match === null ? undefined : match[1];
+    const values: string[] = [];
+    const pattern = /(?:^|\n)transfer-encoding:[ \t]*([^\r\n]+)/giu;
+    let match = pattern.exec(headerText);
+    while (match !== null) {
+        const value = match[1];
+        if (value !== undefined) {
+            values.push(value.trim());
+        }
+        match = pattern.exec(headerText);
+    }
+    return values.length === 0 ? undefined : values.join(", ");
 }
 
 /** Whether the response uses chunked transfer-encoding. */
@@ -178,6 +221,8 @@ export function describeCloseReason(reason: Http1CloseReason): string {
             return `error: ${reason.error.message}`;
         case "redirect_jump":
             return `redirect to ${reason.to}`;
+        case "desynchronised":
+            return `desynchronised: ${reason.error.message}`;
         default:
             return assertNever(reason);
     }

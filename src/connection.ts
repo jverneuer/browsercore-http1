@@ -25,7 +25,9 @@ import {
     systemClock,
 } from "./types.js";
 import {
+    classifyContentLength,
     classifyTransferEncoding,
+    joinedTransferEncoding,
     parseResponse,
     serializeRequest,
     parseChunkedEncoding,
@@ -35,6 +37,7 @@ import { assertNever, createId, createDeferred, decodeAscii, nodeRandomSource } 
 import {
     ConnectionClosedError,
     ConnectionClosingError,
+    ConflictingContentLengthError,
     ContentEncodingError,
     InformationalResponseHookError,
     ResponseTruncatedError,
@@ -45,7 +48,7 @@ import {
 import {
     collectSetCookie,
     describeCloseReason,
-    extractContentLength,
+    extractContentLengthValues,
     extractStatusCode,
     extractTransferEncoding,
     findChunkedBodyEnd,
@@ -106,15 +109,19 @@ function asError(value: unknown): Error {
  * body-delimiting mechanism, the body's byte span) is derived here, once, from
  * (method, buffered bytes). The connection's parse helpers consume the byte
  * span this function computes instead of re-deriving framing, so classifier
- * and parser cannot disagree about where a message ends. The transfer-encoding
- * half of that agreement is literal: both call `classifyTransferEncoding`
- * (message.ts), and RFC 9112 §6.3 rule 3 makes Transfer-Encoding override
- * Content-Length.
+ * and parser cannot disagree about where a message ends. That agreement is
+ * literal: both stages call `classifyTransferEncoding` and
+ * `classifyContentLength` (message.ts) over the SAME joined multi-value
+ * extractions (every header line, comma-joined — never first-wins or
+ * last-wins), and RFC 9112 §6.3 rules 3-4 make Transfer-Encoding override
+ * Content-Length and conflicting Content-Length values a MUST-reject.
  *
  * @throws {UnsupportedTransferEncodingError} when a `transfer-encoding` is
  *     present whose final coding this client cannot decode — the body's end
  *     cannot be determined safely, so the message is rejected before any body
  *     byte is consumed (the parser throws the same way for the same input).
+ * @throws {ConflictingContentLengthError} when `content-length` lines disagree
+ *     on the byte count (the parser throws the same way for the same input).
  */
 function classifyResponseFraming(method: HttpMethod, buf: Uint8Array): ResponseFraming {
     const headerEnd = findHeaderEnd(buf);
@@ -151,9 +158,20 @@ function classifyResponseFraming(method: HttpMethod, buf: Uint8Array): ResponseF
             return assertNever(transferFraming);
     }
 
-    const contentLength = extractContentLength(headerText);
-    if (contentLength !== undefined) {
-        return { kind: "content-length", bodyStart, totalLength: bodyStart + contentLength };
+    const clFraming = classifyContentLength(extractContentLengthValues(headerText));
+    switch (clFraming.kind) {
+        case "length":
+            return { kind: "content-length", bodyStart, totalLength: bodyStart + clFraming.length };
+        case "conflicting":
+            // Duplicate content-length lines that disagree (RFC 9112 §6.3
+            // rule 4) — the parser consults the SAME decision over the SAME
+            // joined values, so both stages reject together instead of one
+            // stage slicing the body short and buffering the remainder.
+            throw new ConflictingContentLengthError(clFraming.values);
+        case "absent":
+            break; // no framing headers — the close delimits the body
+        default:
+            return assertNever(clFraming);
     }
     return { kind: "close-delimited", bodyStart };
 }
@@ -199,6 +217,25 @@ function responseClosedError(framing: InterruptedFraming, buf: Uint8Array): Conn
         default:
             return assertNever(framing);
     }
+}
+
+/**
+ * The outcomes that leave the byte stream at an unknown message boundary.
+ * After any of them the poisoned exchange's remaining bytes — an unconsumed
+ * 101, an un-frameable header block, an unconsumed interim response, or the
+ * final response still to come — would be handed to whichever request reads
+ * next: exactly the response mix-up the interim-skip work exists to remove.
+ * The connection therefore abandons itself (see
+ * {@link Http1ConnectionImpl.abandon}) instead of returning to `idle`.
+ */
+function isDesynchronisingError(cause: unknown): boolean {
+    return (
+        cause instanceof UnsupportedTransferEncodingError ||
+        cause instanceof ConflictingContentLengthError ||
+        cause instanceof SwitchingProtocolsError ||
+        cause instanceof TooManyInformationalResponsesError ||
+        cause instanceof InformationalResponseHookError
+    );
 }
 
 /** Concrete HTTP/1.1 connection. */
@@ -294,20 +331,66 @@ export class Http1ConnectionImpl implements Http1Connection {
                 interceptor.storeCookies(this.cookieUrl(wireReq), collectSetCookie(response.headers));
             }
             return response;
+        } catch (cause: unknown) {
+            // A desynchronising outcome must not merely reject: the `finally`
+            // below would hand the connection back to callers in `idle` with
+            // the poisoned exchange still on the wire, and the NEXT request()
+            // would read it — the exact response mix-up this package exists to
+            // prevent. Abandon instead: the connection goes terminal and the
+            // poisoned bytes are never readable again.
+            if (isDesynchronisingError(cause)) {
+                this.abandon(asError(cause));
+            }
+            throw cause;
         } finally {
             this.pending -= 1;
             if (this.pending === 0) {
-                this.transition({ state: "idle" });
+                // Wake a draining close() regardless of the current state — it
+                // may have pushed a waiter while this request was in flight.
                 if (this.closeWaiters.length > 0) {
                     for (const waiter of this.closeWaiters) {
                         waiter();
                     }
                     this.closeWaiters = [];
                 }
-            } else {
+                // An abandoned connection is TERMINAL (`closed` with a
+                // `desynchronised` reason): resetting it to `idle` here would
+                // resurrect it and let a later request() read the poisoned
+                // bytes. A `closing` set by a draining close() is NOT
+                // terminal — resetting to idle is exactly the protocol
+                // close() relies on to proceed with its teardown.
+                if (this.state.state !== "closed") {
+                    this.transition({ state: "idle" });
+                }
+            } else if (this.state.state !== "closed") {
                 this.transition({ state: "in_flight", pending: this.pending });
             }
         }
+    }
+
+    /**
+     * Abandon the connection after a desynchronising outcome.
+     *
+     * The poisoned exchange's remaining bytes can never be reconciled with
+     * the request stream, so the connection goes TERMINAL immediately:
+     * `closed` with the `desynchronised` reason (carrying the triggering
+     * error for diagnostics) — every later `request()` rejects via
+     * `ensureOpen` and nothing is written — and the transport is closed
+     * underneath so no further bytes for the dead exchange are even accepted.
+     * The poisoned bytes stay in the buffer, unreachable by any read.
+     *
+     * Terminal-by-`closed` (not `closing`) on purpose: `closing` is the
+     * DRAINING state a cooperative `close()` sets and its protocol relies on
+     * the in-flight request's `finally` resetting to `idle` to proceed with
+     * the teardown — an abandoned connection must never re-enter that flow.
+     */
+    private abandon(cause: Error): void {
+        this.transition({ state: "closed", reason: { kind: "desynchronised", error: cause } });
+        this.markTransportClosed();
+        void this.options.transport.close().catch((): void => {
+            // A transport that refuses to close cleanly cannot resurrect the
+            // connection — the state is already terminal.
+        });
     }
 
     public async close(reason?: Http1CloseReason): Promise<void> {
@@ -511,14 +594,16 @@ export class Http1ConnectionImpl implements Http1Connection {
     private async decodeBody(response: HttpResponse): Promise<HttpResponse> {
         let body = response.body;
 
-        // The chunked question is asked through `classifyTransferEncoding` —
-        // the same decision the framing classifier applied to this response —
+        // The chunked question is asked through `classifyTransferEncoding`
+        // over the SAME joined multi-value view the framing classifier used —
         // so the decoder is structurally unable to disagree with the framing
-        // (that disagreement was the both-headers mis-framing bug). An
-        // unsupported transfer-encoding never reaches this point:
+        // (that disagreement was the both-headers mis-framing bug), and a
+        // `transfer-encoding` split across header lines cannot be read
+        // differently here than it was at framing time. An unsupported
+        // transfer-encoding never reaches this point:
         // `classifyResponseFraming` rejects it before any parse, so only the
         // chunked arm is needed here.
-        if (classifyTransferEncoding(response.headers.get("transfer-encoding")).kind === "chunked") {
+        if (classifyTransferEncoding(joinedTransferEncoding(response.headers)).kind === "chunked") {
             body = await materialize(parseChunkedEncoding(chunkIterable(body)));
         }
 
