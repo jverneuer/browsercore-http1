@@ -43,6 +43,16 @@ describe("formatHeaderName", () => {
         expect(formatHeaderName("", "title")).toBe("");
         expect(formatHeaderName("", "original")).toBe("");
     });
+
+    it("throws for a casing mode the HeaderCasing union does not declare", () => {
+        // formatHeaderName's default arm is the assertNever pattern: feed it a
+        // discriminant the union does not declare (the only way to produce one
+        // is a type escape, exactly how the lifecycle guard tests force
+        // unhandled discriminants) to prove the guard fires instead of
+        // silently emitting an untransformed name.
+        const unhandled = "mystery" as unknown as Parameters<typeof formatHeaderName>[1];
+        expect(() => formatHeaderName("Content-Type", unhandled)).toThrowError(/Unexpected value/);
+    });
 });
 
 describe("serializeRequest header casing", () => {

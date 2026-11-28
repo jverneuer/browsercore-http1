@@ -9,23 +9,36 @@ export { connectHttp1, Http1ConnectionImpl } from "./connection.js";
 
 export {
     ChunkEncodingError,
+    ConflictingContentLengthError,
     ConnectionClosedError,
     ConnectionClosingError,
     ContentEncodingError,
     DecodeError,
     Http1Error,
+    InformationalResponseHookError,
     InvalidResponseError,
+    ResponseTruncatedError,
     RedirectLimitError,
+    SwitchingProtocolsError,
+    TooManyInformationalResponsesError,
+    UnsupportedTransferEncodingError,
 } from "./errors.js";
 
+export { type ResponseTruncation } from "./errors.js";
+
 export {
-    type Headers,
-    type ParseResponseResult,
-    type StartLine,
+    classifyContentLength,
+    classifyTransferEncoding,
     formatHeaderName,
     parseChunkedEncoding,
     parseResponse,
     serializeRequest,
+    type ContentLengthFraming,
+    type Headers,
+    type ParseResponseOptions,
+    type ParseResponseResult,
+    type StartLine,
+    type TransferEncodingFraming,
 } from "./message.js";
 
 export {
@@ -54,6 +67,7 @@ export {
     type HeaderCasing,
     type HttpRequest,
     type HttpResponse,
+    type InformationalResponseHook,
     type ParsedHeaderPair,
     type ParsedHeaders,
     type CookieInterceptor,

@@ -47,6 +47,7 @@ try {
 | `ParsedHeaders` | interface | Parsed header container, a flat last-wins `ReadonlyMap` view plus `getHeaderValues(name)` (every value in wire order) |
 | `ParsedHeadersImpl` | class | Immutable `ParsedHeaders` implementation built by `parseResponse` |
 | `ParsedHeaderPair` | interface | One ordered `[name, value]` wire pair |
+| `InformationalResponseHook` | type | `(statusCode, headers)` callback shape for `HttpRequest.onInformationalResponse` |
 | `HttpBodyKind` | discriminated union | `empty` / `bytes` body |
 | `HttpMethod` | literal union | Supported HTTP methods |
 | `Http1ConnectionState` | discriminated union | `idle \| in_flight \| closing \| closed` |
@@ -55,6 +56,10 @@ try {
 | `CookieInterceptor` | interface | Cookie-jar integration seam |
 | `serializeRequest()` | function | Request → wire bytes |
 | `parseResponse()` | function | Wire bytes → response + bytes consumed |
+| `classifyTransferEncoding()` | function | The one transfer-encoding framing decision shared by the framing classifier and `parseResponse` |
+| `TransferEncodingFraming` | type | Discriminated result of `classifyTransferEncoding()` (`absent` / `chunked` / `unsupported` with the offending coding) |
+| `classifyContentLength()` | function | The one content-length framing decision (RFC 9112 §6.3 rule 4) shared by both framing stages |
+| `ContentLengthFraming` | type | Discriminated result of `classifyContentLength()` (`absent` / `length` / `conflicting` with the offending values) |
 | `parseChunkedEncoding()` | function | Decode a chunked body stream |
 | `decompressBody()` | function | Decode a `content-encoding` body |
 | `followRedirects()` | function | Standalone redirect-following helper |
@@ -63,6 +68,109 @@ try {
 | `InvalidResponseError` | class | Unparseable response bytes |
 | `ContentEncodingError` | class | Unsupported/corrupt content-encoding |
 | `ChunkEncodingError` | class | Malformed chunked encoding |
+| `UnsupportedTransferEncodingError` | class | `transfer-encoding` whose final coding is not `chunked` — the body cannot be delimited safely |
+| `ConnectionClosedError` | class | Transport died before a complete response, or a request was issued on an already-closed connection (`bytesReceived` = 0 or the partial prefix) |
+| `ResponseTruncatedError` | class | Transport died mid-body — the response had started, the framed body came up short |
+| `ResponseTruncation` | type | Discriminated union carried by `ResponseTruncatedError.truncation` (`content-length` with `expected`/`received`, or `chunked`) |
+| `SwitchingProtocolsError` | class | `101 Switching Protocols` received — an upgraded protocol would own the connection |
+| `TooManyInformationalResponsesError` | class | More than 10 interim (1xx) responses in a row before the final response |
+| `InformationalResponseHookError` | class | The request's `onInformationalResponse` hook threw (hook's error preserved as `cause`) |
+| `ConflictingContentLengthError` | class | `content-length` lines disagreeing on the byte count, or an off-grammar value (RFC 9112 §6.3 rule 4) |
+
+## Connection death: typed errors, never a truncated body (0.2.8)
+
+When the transport dies mid-exchange, `request()` classifies the death against
+the response's framing decision (RFC 9112 §6.3) and rejects — it never resolves
+a partially-received body:
+
+- **Nothing received, or the header block is incomplete** →
+  `ConnectionClosedError` carrying `bytesReceived` (0, or the size of the
+  partial prefix). This is the signal a caller keys a transparent retry of a
+  REUSED keep-alive connection on (Chromium
+  `HttpNetworkTransaction::ShouldResendRequest`: resend only when no response
+  had started). A rejecting `transport.write()` surfaces the same way, with the
+  transport's error preserved as `cause`.
+- **Headers complete, framed body short** — fewer body bytes than
+  `content-length` promised, or a chunked body without its terminating
+  zero-size chunk — → `ResponseTruncatedError`: `statusCode` plus
+  `truncation`, either
+  `{ framing: "content-length", expected, received }` or
+  `{ framing: "chunked" }`. The response had already started, so it must
+  surface as an error: a silently short body is corruption the caller cannot
+  detect. Both errors match by `instanceof` and by their `kind` on
+  `Http1Error.kind` (`"ConnectionClosedError"` /
+  `"ResponseTruncatedError"`).
+- **Close-delimited** (no `content-length`, not chunked, and not a
+  HEAD/1xx/204/304 response): the close IS the body's end delimiter
+  (RFC 9112 §6.3 item 3), so the response resolves with the buffered bytes —
+  unchanged behaviour, not an error.
+- HEAD, 1xx, 204 and 304 responses still resolve at the header terminator
+  alone, regardless of the framing headers they carry (RFC 9110 §9.3.3).
+- After any of these failures the connection instance fails further `request()`
+  calls fast with the same closed errors — it never hangs on a dead transport.
+
+### Interim (1xx) responses and Transfer-Encoding precedence (0.2.8)
+
+- **Interim responses are consumed and skipped** (RFC 9110 §15.3): `100
+  Continue`, `103 Early Hints` and every other 1xx except `101` are drained
+  exactly (a 1xx is terminated by its header block, RFC 9112 §6.3 item 1) and
+  `request()` resolves with the FINAL response only. Resolving with the
+  interim — the previous behaviour — left the real response buffered for the
+  NEXT request on the keep-alive connection: a response mix-up. More than 10
+  interim responses in a row reject with `TooManyInformationalResponsesError`.
+  `101 Switching Protocols` is a FINAL response that hands the byte stream to
+  an upgraded protocol this client cannot honor, so it rejects with
+  `SwitchingProtocolsError` instead of being skipped.
+- **`onInformationalResponse` hook**: requests may carry
+  `onInformationalResponse?: (statusCode, headers) => void`. It is invoked
+  synchronously, once per interim response and before reading continues, with
+  the interim status and its parsed headers (e.g. Early Hints `Link` headers
+  while the real response is still in flight). When absent, behaviour is
+  identical. A throwing hook rejects the request with
+  `InformationalResponseHookError`, the hook's error preserved as `cause`
+  (the same wrapper pattern as a failed `transport.write()`).
+- **Desynchronising outcomes close the connection**: `SwitchingProtocolsError`,
+  `TooManyInformationalResponsesError`, `InformationalResponseHookError`,
+  `UnsupportedTransferEncodingError` and `ConflictingContentLengthError` all
+  leave the byte stream at an unknown message boundary — the poisoned
+  exchange's remaining bytes would otherwise be handed to whichever request
+  reads next (the next request used to RESOLVE with the previous exchange's
+  final response). The connection therefore abandons itself: it goes terminal,
+  `closed` with a `desynchronised` close reason carrying the triggering error,
+  the transport is closed underneath, and every later `request()` rejects with
+  the typed `ConnectionClosedError` (`bytesReceived: 0`, message naming the
+  `desynchronised` reason) without anything being written.
+- **Transfer-Encoding overrides Content-Length** (RFC 9112 §6.3 rule 3): the
+  framing classifier and `parseResponse` share ONE decision
+  (`classifyTransferEncoding()`) over ONE joined multi-value extraction —
+  every `transfer-encoding` header line, comma-joined (RFC 9112 §5.3), so a
+  value split or duplicated across lines cannot read differently at each
+  stage. A response carrying both headers is framed chunked AND decoded
+  chunked — previously the classifier cut the body at `content-length` while
+  the parser decoded chunked, corrupting keep-alive framing in both
+  directions. A `transfer-encoding` whose final coding is not `chunked`
+  (e.g. `gzip`, or `chunked` applied more than once) rejects with
+  `UnsupportedTransferEncodingError` before any body byte is consumed — never
+  silently re-framed as content-length or close-delimited. HEAD/1xx/204/304
+  responses are header-terminated, so lying framing headers there (including a
+  hostile `transfer-encoding: gzip`) never trigger the rejection.
+- **Conflicting or off-grammar Content-Length is rejected** (RFC 9112 §6.3
+  rule 4): both stages run `classifyContentLength()` over every
+  `content-length` line. The value must be `1*DIGIT` — `Number()`-style
+  leniency (`0x10` → 16, `+5` → 5, `5e0` → 5) is gone — and lines whose
+  values disagree on one decimal byte count reject with
+  `ConflictingContentLengthError`. Previously the classifier took the first
+  value while the parser took the last: the body was sliced with one number
+  and the remainder stayed in the keep-alive buffer. Duplicates agreeing on
+  the same decimal value (`5` and `05`) remain legal, and a value-less
+  `content-length:` line carries no length claim (treated as absent: a lone
+  empty line close-delimits the message; beside a `5` line it frames the body
+  with `5`).
+- **`ConnectionClosedError.bytesReceived` counts only bytes toward the FINAL
+  response**: interim responses drained before it are excluded, so `0` still
+  means "the final response never started" even when interim traffic had
+  already flowed — the transparent-retry signal stays keyed to the final
+  response's progress.
 
 ## Dependency graph
 

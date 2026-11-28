@@ -31,7 +31,7 @@ export type HttpMethod =
 /**
  * What kind of body a request carries — makes the absent body unrepresentable.
  *
- * Streaming request bodies are not implemented (no PLAN step); the union is
+ * Streaming request bodies are out of scope (no PLAN step); the union is
  * closed at `empty` | `bytes`. The `default: assertNever` guard in
  * `serializeRequest` keeps this honest — adding a variant forces a compile error
  * until handled.
@@ -39,6 +39,52 @@ export type HttpMethod =
 export type HttpBodyKind =
     | { readonly kind: "empty" }
     | { readonly kind: "bytes"; readonly data: Uint8Array };
+
+/**
+ * The response-framing decision for one pass over the connection's byte buffer
+ * (RFC 9112 §6.3, RFC 9110 §9.3.3).
+ *
+ * A pure classifier in connection.ts maps (request method, buffered bytes) onto
+ * this union; the connection's read loop consumes it. Keeping the decision in
+ * one typed place is what makes a mid-response transport death classifiable:
+ * when the close arrives, the framing kind already in hand says exactly what
+ * the bytes mean — an incomplete header block or a short framed body is a dead
+ * connection (a typed error, never a resolving read), while `close-delimited`
+ * is a COMPLETE response whose body legitimately ends at the close (§6.3 item
+ * 3). Domain types live here, in the package's single source of truth.
+ */
+export type ResponseFraming =
+    /** The `\r\n\r\n` header terminator has not arrived yet. */
+    | { readonly kind: "headers-incomplete" }
+    /**
+     * HEAD / 1xx / 204 / 304 — body-less regardless of header fields; resolved
+     * on the header terminator alone.
+     */
+    | {
+        readonly kind: "bodyless";
+        readonly bodyStart: number;
+        /**
+         * The status extracted while deciding bodylessness (0 when the status
+         * line was unparseable — only possible for HEAD, whose bodylessness
+         * is method-derived). Carried on the decision so `readResponse`'s
+         * interim-skip loop can tell a final bodyless response (HEAD/204/304)
+         * from a 1xx interim one (drained and skipped) and from `101` —
+         * without re-deriving the status per loop pass and drifting from the
+         * classifier's extraction.
+         */
+        readonly statusCode: number;
+    }
+    /** Body delimited by `content-length` bytes after the header block. */
+    | {
+        readonly kind: "content-length";
+        readonly bodyStart: number;
+        /** Absolute offset of the message's end in the buffer. */
+        readonly totalLength: number;
+    }
+    /** Body delimited by chunked transfer-encoding's terminating zero chunk. */
+    | { readonly kind: "chunked"; readonly bodyStart: number }
+    /** Body runs until the transport closes (no framing headers present). */
+    | { readonly kind: "close-delimited"; readonly bodyStart: number };
 
 /**
  * How header field names are cased when serialized to the wire by
@@ -64,6 +110,22 @@ export interface HttpRequest {
      * `lowercase` for backward compatibility when omitted.
      */
     readonly headerCasing?: HeaderCasing;
+    /**
+     * Optional progress hook for interim (1xx) responses received before the
+     * final one (RFC 9110 §15.3) — e.g. `103 Early Hints` from a CDN or `100
+     * Continue`. Invoked synchronously, once per interim response, with its
+     * status code and parsed headers, before the connection reads on;
+     * `request()` still resolves with the FINAL response only. When absent,
+     * interim responses are skipped silently — behaviour is identical
+     * otherwise. A throwing hook rejects the request with
+     * `InformationalResponseHookError` (the hook's error preserved as
+     * `cause`) and abandons the connection (terminal `closed` with the
+     * `desynchronised` reason; later requests reject with the typed
+     * `ConnectionClosedError`) —
+     * the exchange's final response would otherwise be mis-delivered to a
+     * later request.
+     */
+    readonly onInformationalResponse?: InformationalResponseHook;
 }
 
 /** A single parsed header pair, in wire order (no framing detail). */
@@ -197,12 +259,30 @@ export interface HttpResponse {
     readonly body: Uint8Array;
 }
 
+/**
+ * Progress hook for interim (1xx) responses (RFC 9110 §15.3) — the shape of
+ * {@link HttpRequest.onInformationalResponse}.
+ */
+export type InformationalResponseHook = (statusCode: number, headers: ParsedHeaders) => void;
+
 /** Why an HTTP/1.1 connection was closed. */
 export type Http1CloseReason =
     | { readonly kind: "client_close" }
     | { readonly kind: "remote_close" }
     | { readonly kind: "error"; readonly error: Error }
-    | { readonly kind: "redirect_jump"; readonly to: string };
+    | { readonly kind: "redirect_jump"; readonly to: string }
+    /**
+     * The connection abandoned itself after a framing outcome that leaves the
+     * byte stream at an unknown message boundary (unsupported
+     * transfer-encoding, conflicting content-length, `101 Switching
+     * Protocols`, too many interim responses, a throwing
+     * `onInformationalResponse` hook). The poisoned exchange's remaining
+     * bytes can never be reconciled with the request stream, so the
+     * connection goes terminal instead of handing them to a later request —
+     * the `error` field carries the typed outcome that caused the
+     * abandonment.
+     */
+    | { readonly kind: "desynchronised"; readonly error: Error };
 
 /** Lifecycle state of an HTTP/1.1 connection. */
 export type Http1ConnectionState =
@@ -219,8 +299,22 @@ export interface Http1Connection {
     readonly state: Http1ConnectionState;
 
     /**
-     * Send a request and await the full response. Resolves when the response
-     * headers + body have been read and decoded (per content-encoding).
+     * Send a request and await the full response. Resolves when the FINAL
+     * response's headers + body have been read and decoded (per
+     * content-encoding). Interim (1xx) responses received before the final
+     * one (RFC 9110 §15.3) are drained, optionally reported via
+     * `HttpRequest.onInformationalResponse`, and skipped — except `101
+     * Switching Protocols`, which rejects with `SwitchingProtocolsError`.
+     *
+     * Outcomes that leave the byte stream at an unknown message boundary —
+     * `SwitchingProtocolsError`, `TooManyInformationalResponsesError`,
+     * `InformationalResponseHookError`, `UnsupportedTransferEncodingError`,
+     * `ConflictingContentLengthError` — also abandon the connection: it goes
+     * TERMINAL, state `closed` with the `desynchronised` reason carrying the
+     * triggering error, the transport is closed underneath, and every later
+     * `request()` rejects with the typed `ConnectionClosedError`
+     * (`bytesReceived: 0`, message naming the `desynchronised` reason), so
+     * the poisoned exchange's bytes are never delivered to a later request.
      */
     request(req: HttpRequest): Promise<HttpResponse>;
 

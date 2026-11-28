@@ -3,11 +3,14 @@
  *
  * Pure scanning/decoding functions over raw response bytes — factored out of
  * `connection.ts` so the connection class stays focused on lifecycle and
- * request/response orchestration. None of these are exported; they are
- * consumed solely by the connection implementation.
+ * request/response orchestration. These are package-internal (not re-exported
+ * from index.ts). Framing INTERPRETATION lives in message.ts
+ * (`classifyTransferEncoding`) — the helpers here only extract the raw header
+ * values so the one framing decision cannot be duplicated or drift.
  */
 
 import type { Http1CloseReason, HttpMethod, ParsedHeaders } from "./types.js";
+import { classifyTransferEncoding } from "./message.js";
 import { assertNever, decodeAscii, consumeTrailers } from "./utils.js";
 
 /** Find the offset of the `\r\n\r\n` header terminator, or -1 if not present. */
@@ -25,24 +28,94 @@ export function findHeaderEnd(buf: Uint8Array): number {
     return -1;
 }
 
-/** Extract the `content-length` header value, or `undefined` if absent. */
+/**
+ * Extract EVERY `content-length` header value from a header block, verbatim
+ * (trimmed), in wire order — the raw strings the shared
+ * `classifyContentLength` decision (message.ts) interprets.
+ *
+ * A global scan is required, not first-wins: RFC 9112 §6.3 rule 4 makes
+ * duplicated `content-length` lines with differing values a MUST-reject, and
+ * a first-line-only view would hide exactly the second line that conflicts.
+ * The parser derives the same array from `getHeaderValues`, so both framing
+ * stages decide on identical input.
+ */
+export function extractContentLengthValues(headerText: string): string[] {
+    const values: string[] = [];
+    const pattern = /(?:^|\n)content-length:[ \t]*([^\r\n]+)/giu;
+    let match = pattern.exec(headerText);
+    while (match !== null) {
+        const value = match[1];
+        if (value !== undefined) {
+            const trimmed = value.trim();
+            // A value-less `content-length:` line (empty after trimming) carries
+            // no length claim and is dropped here — exactly like the parser's
+            // joined view — so both stages treat it as ABSENT instead of
+            // disagreeing (a lone empty line close-delimits; `Number("")` would
+            // have framed it zero-length).
+            if (trimmed !== "") {
+                values.push(trimmed);
+            }
+        }
+        match = pattern.exec(headerText);
+    }
+    return values;
+}
+
+/**
+ * Extract the `content-length` framing length, or `undefined` if absent (or
+ * not a valid non-negative decimal integer). A thin convenience over
+ * {@link extractContentLengthValues} for callers that only want the number —
+ * the framing decision itself lives in `classifyContentLength` (message.ts).
+ */
 export function extractContentLength(headerText: string): number | undefined {
-    const match = /(?:^|\n)content-length:\s*(\d+)\r?/iu.exec(headerText);
-    if (match === null) {
+    const values = extractContentLengthValues(headerText);
+    const first = values[0];
+    if (first === undefined) {
         return undefined;
     }
-    const value = match[1];
-    return value === undefined ? undefined : Number(value);
+    const length = Number(first);
+    return Number.isInteger(length) && length >= 0 ? length : undefined;
+}
+
+/**
+ * Extract the `transfer-encoding` field as ONE joined value over EVERY
+ * `transfer-encoding` line (RFC 9112 §5.3 — a field's values may arrive on
+ * multiple lines), or `undefined` if the header is absent.
+ *
+ * The join mirrors what `parseResponse` derives from the parsed multi-value
+ * view, so the classifier and the parser hand `classifyTransferEncoding` the
+ * IDENTICAL string — a first-line-only view here would let
+ * `transfer-encoding: chunked` followed by `transfer-encoding: gzip` decode
+ * one layer of a two-layer framing. The value is not interpreted here; it is
+ * handed to the single framing decision (message.ts).
+ */
+export function extractTransferEncoding(headerText: string): string | undefined {
+    const values: string[] = [];
+    const pattern = /(?:^|\n)transfer-encoding:[ \t]*([^\r\n]+)/giu;
+    let match = pattern.exec(headerText);
+    while (match !== null) {
+        const value = match[1];
+        if (value !== undefined) {
+            const trimmed = value.trim();
+            // Same value-less-line rule as extractContentLengthValues: an
+            // empty `transfer-encoding:` line is dropped so the classifier and
+            // the parser (which filters empties too) see identical input.
+            if (trimmed !== "") {
+                values.push(trimmed);
+            }
+        }
+        match = pattern.exec(headerText);
+    }
+    return values.length === 0 ? undefined : values.join(", ");
 }
 
 /** Whether the response uses chunked transfer-encoding. */
 export function isChunkedEncoding(headerText: string): boolean {
-    const match = /(?:^|\n)transfer-encoding:\s*([^\r\n]+)/iu.exec(headerText);
-    if (match === null) {
-        return false;
-    }
-    const value = match[1];
-    return value !== undefined && value.toLowerCase().includes("chunked");
+    // Delegates to the shared decision so this predicate cannot disagree with
+    // parseResponse or the framing classifier. Note the semantics this pins:
+    // only a FINAL chunked coding counts — `chunked, gzip` is unsupported
+    // (the last coding is what delimits the body), not "contains chunked".
+    return classifyTransferEncoding(extractTransferEncoding(headerText)).kind === "chunked";
 }
 
 /**
@@ -79,6 +152,23 @@ export function isBodylessResponse(method: HttpMethod, statusCode: number | unde
         return false;
     }
     return (statusCode >= 100 && statusCode < 200) || statusCode === 204 || statusCode === 304;
+}
+
+/**
+ * Whether a status is an interim (1xx) response the connection can consume
+ * and skip: `request()` must resolve with the FINAL response only
+ * (RFC 9110 §15.3), so 100/102/103/etc. are drained and read past.
+ *
+ * 101 is excluded on purpose: it is a FINAL response that hands the byte
+ * stream to an upgraded protocol (RFC 9110 §15.3.2) — skipping it as interim
+ * would hang the request waiting for a second final response this protocol
+ * can never receive, so it rejects with `SwitchingProtocolsError` instead.
+ * The status-based check is method-independent on purpose: a `103 Early
+ * Hints` before a HEAD's final 200 is still interim (RFC 9110 §15.3 applies
+ * to every request method).
+ */
+export function isInterimStatus(statusCode: number): boolean {
+    return statusCode >= 100 && statusCode < 200 && statusCode !== 101;
 }
 
 /**
@@ -145,6 +235,8 @@ export function describeCloseReason(reason: Http1CloseReason): string {
             return `error: ${reason.error.message}`;
         case "redirect_jump":
             return `redirect to ${reason.to}`;
+        case "desynchronised":
+            return `desynchronised: ${reason.error.message}`;
         default:
             return assertNever(reason);
     }

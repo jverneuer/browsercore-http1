@@ -4,6 +4,7 @@ import type { Transport } from "@browsercore/transport";
 import { zlibDecompressionProvider as compression } from "./helpers/zlib-provider.js";
 import { gzipSync, brotliCompressSync } from "node:zlib";
 import { connectHttp1 } from "../src/connection.js";
+import { ContentEncodingError } from "../src/errors.js";
 
 /** A fake in-memory transport that answers each write with a queued response. */
 class FakeTransport extends EventEmitter implements Transport {
@@ -131,5 +132,37 @@ describe("Http1Connection body decoding", () => {
         });
         await conn.close();
         expect(new TextDecoder().decode(response.body)).toBe(payload);
+    });
+
+    it("rejects a content-encoding response when no decompression provider was injected", async () => {
+        // No decompressionProvider option here: the connection cannot decode
+        // safely, and raising ContentEncodingError keeps the "no corrupt
+        // bytes" invariant instead of returning the compressed body as-is.
+        const body = new Uint8Array(gzipSync(enc("compressed")));
+        const wire = new Uint8Array([
+            ...enc(`HTTP/1.1 200 OK\r\ncontent-encoding: gzip\r\ncontent-length: ${body.length}\r\n\r\n`),
+            ...body,
+        ]);
+
+        const transport = new FakeTransport();
+        transport.queueResponse(wire);
+        const conn = await connectHttp1({ transport });
+        const error = await conn
+            .request({
+                method: "GET",
+                url: "/",
+                headers: new Map([["host", "example.com"]]),
+                body: { kind: "empty" },
+            })
+            .then(
+                (): { ok: true } => ({ ok: true }),
+                (reason: unknown): { ok: false; error: unknown } => ({ ok: false, error: reason }),
+            );
+        await conn.close();
+        if (error.ok) {
+            throw new Error("expected the request to reject without a decompression provider");
+        }
+        expect(error.error).toBeInstanceOf(ContentEncodingError);
+        expect((error.error as ContentEncodingError).encoding).toBe("gzip");
     });
 });
