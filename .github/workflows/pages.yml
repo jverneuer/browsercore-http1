@@ -10,6 +10,7 @@ on:
 
 permissions:
   contents: read
+  actions: write
   pages: write
   id-token: write
 
@@ -33,6 +34,29 @@ jobs:
           github-token: ${{ secrets.GITHUB_TOKEN }}
       - run: mv _site/.github/coverage-badge.json _site/badge.json && rm -rf _site/.github
       - uses: actions/configure-pages@v6
+      # Re-running a failed job uploads a second github-pages artifact and
+      # deploy-pages then refuses to pick between the duplicates; remove the
+      # stale attempts before uploading again.
+      - name: Remove stale github-pages artifacts from earlier attempts
+        run: |
+          ids=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID}/artifacts" --jq '.artifacts[] | select(.name=="github-pages") | .id' 2>/dev/null || true)
+          if [ -z "$ids" ]; then
+            echo "No stale github-pages artifacts to remove."
+            exit 0
+          fi
+          for id in $ids; do
+            if err=$(gh api -X DELETE "repos/${GITHUB_REPOSITORY}/actions/artifacts/${id}" 2>&1); then
+              echo "Deleted stale github-pages artifact ${id}."
+            elif grep -q "404" <<<"$err"; then
+              echo "Stale github-pages artifact ${id} is already gone (404)."
+            else
+              echo "::error::Failed to delete stale github-pages artifact ${id}: ${err}"
+              exit 1
+            fi
+          done
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN_ID: ${{ github.run_id }}
       - uses: actions/upload-pages-artifact@v5
         with:
           path: _site/
