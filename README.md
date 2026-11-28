@@ -69,13 +69,13 @@ try {
 | `ContentEncodingError` | class | Unsupported/corrupt content-encoding |
 | `ChunkEncodingError` | class | Malformed chunked encoding |
 | `UnsupportedTransferEncodingError` | class | `transfer-encoding` whose final coding is not `chunked` — the body cannot be delimited safely |
-| `ConnectionClosedError` | class | Transport died before a complete response (`bytesReceived` = 0 or the partial prefix) |
+| `ConnectionClosedError` | class | Transport died before a complete response, or a request was issued on an already-closed connection (`bytesReceived` = 0 or the partial prefix) |
 | `ResponseTruncatedError` | class | Transport died mid-body — the response had started, the framed body came up short |
 | `ResponseTruncation` | type | Discriminated union carried by `ResponseTruncatedError.truncation` (`content-length` with `expected`/`received`, or `chunked`) |
 | `SwitchingProtocolsError` | class | `101 Switching Protocols` received — an upgraded protocol would own the connection |
 | `TooManyInformationalResponsesError` | class | More than 10 interim (1xx) responses in a row before the final response |
 | `InformationalResponseHookError` | class | The request's `onInformationalResponse` hook threw (hook's error preserved as `cause`) |
-| `ConflictingContentLengthError` | class | `content-length` lines disagreeing on the byte count (RFC 9112 §6.3 rule 4) |
+| `ConflictingContentLengthError` | class | `content-length` lines disagreeing on the byte count, or an off-grammar value (RFC 9112 §6.3 rule 4) |
 
 ## Connection death: typed errors, never a truncated body (0.2.8)
 
@@ -135,10 +135,11 @@ a partially-received body:
   leave the byte stream at an unknown message boundary — the poisoned
   exchange's remaining bytes would otherwise be handed to whichever request
   reads next (the next request used to RESOLVE with the previous exchange's
-  final response). The connection therefore abandons itself: it transitions to
+  final response). The connection therefore abandons itself: it goes terminal,
   `closed` with a `desynchronised` close reason carrying the triggering error,
-  the transport is closed underneath, and every later `request()` rejects
-  (naming the `desynchronised` reason) without anything being written.
+  the transport is closed underneath, and every later `request()` rejects with
+  the typed `ConnectionClosedError` (`bytesReceived: 0`, message naming the
+  `desynchronised` reason) without anything being written.
 - **Transfer-Encoding overrides Content-Length** (RFC 9112 §6.3 rule 3): the
   framing classifier and `parseResponse` share ONE decision
   (`classifyTransferEncoding()`) over ONE joined multi-value extraction —
@@ -153,14 +154,18 @@ a partially-received body:
   silently re-framed as content-length or close-delimited. HEAD/1xx/204/304
   responses are header-terminated, so lying framing headers there (including a
   hostile `transfer-encoding: gzip`) never trigger the rejection.
-- **Conflicting Content-Length is rejected** (RFC 9112 §6.3 rule 4): both
-  stages run `classifyContentLength()` over every `content-length` line —
-  lines whose values disagree on one decimal byte count (or a value that is
-  not a non-negative integer) reject with `ConflictingContentLengthError`.
-  Previously the classifier took the first value while the parser took the
-  last: the body was sliced with one number and the remainder stayed in the
-  keep-alive buffer. Duplicates agreeing on the same decimal value (`5` and
-  `05`) remain legal.
+- **Conflicting or off-grammar Content-Length is rejected** (RFC 9112 §6.3
+  rule 4): both stages run `classifyContentLength()` over every
+  `content-length` line. The value must be `1*DIGIT` — `Number()`-style
+  leniency (`0x10` → 16, `+5` → 5, `5e0` → 5) is gone — and lines whose
+  values disagree on one decimal byte count reject with
+  `ConflictingContentLengthError`. Previously the classifier took the first
+  value while the parser took the last: the body was sliced with one number
+  and the remainder stayed in the keep-alive buffer. Duplicates agreeing on
+  the same decimal value (`5` and `05`) remain legal, and a value-less
+  `content-length:` line carries no length claim (treated as absent: a lone
+  empty line close-delimits the message; beside a `5` line it frames the body
+  with `5`).
 - **`ConnectionClosedError.bytesReceived` counts only bytes toward the FINAL
   response**: interim responses drained before it are excluded, so `0` still
   means "the final response never started" even when interim traffic had

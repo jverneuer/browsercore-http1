@@ -46,7 +46,15 @@ export function extractContentLengthValues(headerText: string): string[] {
     while (match !== null) {
         const value = match[1];
         if (value !== undefined) {
-            values.push(value.trim());
+            const trimmed = value.trim();
+            // A value-less `content-length:` line (empty after trimming) carries
+            // no length claim and is dropped here — exactly like the parser's
+            // joined view — so both stages treat it as ABSENT instead of
+            // disagreeing (a lone empty line close-delimits; `Number("")` would
+            // have framed it zero-length).
+            if (trimmed !== "") {
+                values.push(trimmed);
+            }
         }
         match = pattern.exec(headerText);
     }
@@ -88,7 +96,13 @@ export function extractTransferEncoding(headerText: string): string | undefined 
     while (match !== null) {
         const value = match[1];
         if (value !== undefined) {
-            values.push(value.trim());
+            const trimmed = value.trim();
+            // Same value-less-line rule as extractContentLengthValues: an
+            // empty `transfer-encoding:` line is dropped so the classifier and
+            // the parser (which filters empties too) see identical input.
+            if (trimmed !== "") {
+                values.push(trimmed);
+            }
         }
         match = pattern.exec(headerText);
     }

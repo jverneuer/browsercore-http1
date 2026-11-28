@@ -375,9 +375,11 @@ export class Http1ConnectionImpl implements Http1Connection {
      * the request stream, so the connection goes TERMINAL immediately:
      * `closed` with the `desynchronised` reason (carrying the triggering
      * error for diagnostics) — every later `request()` rejects via
-     * `ensureOpen` and nothing is written — and the transport is closed
-     * underneath so no further bytes for the dead exchange are even accepted.
-     * The poisoned bytes stay in the buffer, unreachable by any read.
+     * `ensureOpen` with the typed `ConnectionClosedError` (`bytesReceived: 0`,
+     * message naming the `desynchronised` reason) and nothing is written —
+     * and the transport is closed underneath so no further bytes for the dead
+     * exchange are even accepted. The poisoned bytes stay in the buffer,
+     * unreachable by any read.
      *
      * Terminal-by-`closed` (not `closing`) on purpose: `closing` is the
      * DRAINING state a cooperative `close()` sets and its protocol relies on
@@ -687,7 +689,16 @@ export class Http1ConnectionImpl implements Http1Connection {
             case "closing":
                 throw new ConnectionClosingError();
             case "closed":
-                throw new Error(`connection is closed: ${describeCloseReason(s.reason)}`);
+                // Typed per code-standards §16: a request refused on an
+                // already-closed connection must be matchable, not a bare
+                // Error. ConnectionClosedError with bytesReceived 0 is
+                // semantically "this connection is closed; a new one is
+                // needed" — exactly the signal @browsercore/fetch keys its
+                // transparent retry on — and the detail embeds the close
+                // reason (e.g. `desynchronised: …`) for diagnostics.
+                throw new ConnectionClosedError(0, {
+                    detail: `connection is closed: ${describeCloseReason(s.reason)}`,
+                });
             default:
                 assertNever(s);
         }

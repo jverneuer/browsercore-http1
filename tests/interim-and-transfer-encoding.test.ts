@@ -10,7 +10,9 @@ import {
     TooManyInformationalResponsesError,
     UnsupportedTransferEncodingError,
 } from "../src/errors.js";
-import { classifyContentLength, classifyTransferEncoding, parseResponse } from "../src/message.js";
+import { classifyContentLength, classifyTransferEncoding, joinedContentLengthValues, parseResponse } from "../src/message.js";
+import { extractContentLengthValues } from "../src/connection-helpers.js";
+import { ParsedHeadersImpl } from "../src/types.js";
 import type { Http1Connection, HttpResponse, InformationalResponseHook, HttpRequest } from "../src/types.js";
 
 /**
@@ -151,6 +153,14 @@ async function expectAbandoned(
 ): Promise<void> {
     expect(conn.state.state).toBe("closed");
     const laterError = await rejectionOf(conn.request(getReq("/after-desync")));
+    // Typed per code-standards §16: a request refused on an already-closed
+    // connection rejects with ConnectionClosedError — bytesReceived 0 is the
+    // "this connection is closed; a new one is needed" signal @browsercore/
+    // fetch keys its retry on — never a bare Error.
+    expect(laterError).toBeInstanceOf(ConnectionClosedError);
+    const closedError = laterError as ConnectionClosedError;
+    expect(closedError.kind).toBe("ConnectionClosedError");
+    expect(closedError.bytesReceived).toBe(0);
     expect(laterError.message).toContain("desynchronised");
     expect(transport.written.length).toBe(writtenSoFar);
 }
@@ -221,6 +231,18 @@ describe("classifyContentLength — the one content-length framing decision", ()
         expect(classifyContentLength(["3.5"]).kind).toBe("conflicting");
         expect(classifyContentLength(["-1"]).kind).toBe("conflicting");
     });
+
+    it("rejects off-grammar values that Number() would silently accept", () => {
+        // RFC 9112 §6.3 rule 4 grammar: content-length = 1*DIGIT. Number() is
+        // LOOSER — 0x10 → 16, +5 → 5, 5e0 → 5 — so each of these must be
+        // rejected as unframeable, not parsed into some other byte count.
+        expect(classifyContentLength(["0x10"])).toEqual({
+            kind: "conflicting",
+            values: ["0x10"],
+        });
+        expect(classifyContentLength(["+5"]).kind).toBe("conflicting");
+        expect(classifyContentLength(["5e0"]).kind).toBe("conflicting");
+    });
 });
 
 describe("conflicting content-length values (RFC 9112 §6.3 rule 4)", () => {
@@ -235,6 +257,18 @@ describe("conflicting content-length values (RFC 9112 §6.3 rule 4)", () => {
         expect(caught).toBeInstanceOf(ConflictingContentLengthError);
         expect((caught as ConflictingContentLengthError).values).toEqual(["5", "3"]);
         expect((caught as ConflictingContentLengthError).message).toContain("5, 3");
+    });
+
+    it("(parser) rejects an off-grammar content-length value Number() would accept", () => {
+        const raw = "HTTP/1.1 200 OK\r\ncontent-length: 0x10\r\n\r\nbody";
+        let caught: unknown;
+        try {
+            parseResponse(enc(raw));
+        } catch (cause: unknown) {
+            caught = cause;
+        }
+        expect(caught).toBeInstanceOf(ConflictingContentLengthError);
+        expect((caught as ConflictingContentLengthError).values).toEqual(["0x10"]);
     });
 
     it("rejects duplicated content-length at the connection and abandons it", async () => {
@@ -261,6 +295,87 @@ describe("conflicting content-length values (RFC 9112 §6.3 rule 4)", () => {
         await expectAbandoned(conn, transport, 1);
         await conn.close();
     }, 2000);
+
+    it("rejects an off-grammar `+5` content-length at the connection and abandons it", async () => {
+        // Number() accepts "+5"; the wire grammar is 1*DIGIT — this must
+        // reject at framing time (before any body byte is consumed), not be
+        // parsed into a 5-byte body.
+        const transport = new HandTransport();
+        const conn = await connectHttp1({ transport });
+        const pending = conn.request(getReq());
+        const rejection = rejectionOf(pending);
+        await flush();
+
+        transport.pushData(enc("HTTP/1.1 200 OK\r\ncontent-length: +5\r\n\r\nhello"));
+        await flush();
+
+        const error = await rejection;
+        expect(error).toBeInstanceOf(ConflictingContentLengthError);
+        expect((error as ConflictingContentLengthError).values).toEqual(["+5"]);
+        await expectAbandoned(conn, transport, 1);
+        await conn.close();
+    }, 2000);
+
+    it("treats a value-less content-length line as absent — `5` beside an empty line frames with 5", async () => {
+        // RFC reading (stated in classifyContentLength's doc): a field line
+        // whose value is empty after trimming (RFC 9112 §5.2 permits an empty
+        // field-value) carries NO length claim, so both stages drop it BEFORE
+        // the decision — the pair `5` + `` frames the body with `5`. It is
+        // never read as 0, which Number("") would have produced.
+        const transport = new HandTransport();
+        const conn = await connectHttp1({ transport });
+        const first = conn.request(getReq("/a"));
+        await flush();
+
+        transport.pushData(enc("HTTP/1.1 200 OK\r\ncontent-length: 5\r\ncontent-length:\r\n\r\nhello"));
+        await flush();
+
+        const response = await first;
+        expect(response.statusCode).toBe(200);
+        expect(dec(response.body)).toBe("hello");
+
+        const second = conn.request(getReq("/b"));
+        await flush();
+        transport.pushData(FINAL_CREATED);
+        await flush();
+        expect(dec((await second).body)).toBe("new");
+        expect(transport.written.length).toBe(2);
+        await conn.close();
+    }, 2000);
+
+    it("close-delimits a lone value-less content-length line", async () => {
+        // Empty-only: no length claim at all → RFC 9112 §6.3's no-framing
+        // fallback — the close delimits the body. (Zero-length framing would
+        // have hung the read or truncated the body.)
+        const transport = new HandTransport();
+        const conn = await connectHttp1({ transport });
+        const pending = conn.request(getReq());
+        await flush();
+
+        transport.pushData(enc("HTTP/1.1 200 OK\r\ncontent-length:\r\n\r\nstreamed"));
+        await flush();
+        transport.closeRemote();
+
+        const response = await pending;
+        expect(response.statusCode).toBe(200);
+        expect(dec(response.body)).toBe("streamed");
+        await conn.close();
+    }, 2000);
+
+    it("keeps value-less content-length lines invisible at BOTH stages", () => {
+        // Stage agreement: the byte-level scan and the parsed multi-value view
+        // must both drop the empty line, or one stage would close-delimit
+        // while the other frames zero-length.
+        expect(extractContentLengthValues("HTTP/1.1 200 OK\r\ncontent-length:\r\n")).toEqual([]);
+        expect(extractContentLengthValues("HTTP/1.1 200 OK\r\ncontent-length:   \r\n")).toEqual([]);
+        expect(
+            joinedContentLengthValues(
+                new ParsedHeadersImpl([{ name: "content-length", value: "" }]),
+            ),
+        ).toEqual([]);
+        // Trimmed values flow through the scan verbatim for the decision.
+        expect(extractContentLengthValues("HTTP/1.1 200 OK\r\ncontent-length: 5 \r\n")).toEqual(["5"]);
+    });
 
     it("accepts duplicate content-length lines with the same decimal value", async () => {
         // Same decimal value across two lines is legal (RFC 9112 §6.3 rule 4)

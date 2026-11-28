@@ -118,22 +118,40 @@ export type ContentLengthFraming =
 /**
  * Decide how repeated `content-length` header values frame the body.
  *
- * Values are compared as DECIMAL numbers, so `5` and `05` agree (RFC 9112
- * §6.3 rule 4 says "the same, decimal values"). A value that is not a
- * non-negative integer (`abc`, `3.5`, `-1`) cannot delimit a body and makes
- * the whole set conflicting. `values` are the verbatim (trimmed) header
- * values across every `content-length` line — see
- * {@link joinedContentLengthValues} for the parser side and
- * `extractContentLengthValues` (connection-helpers) for the classifier side.
+ * RFC 9112 §6.3 rule 4 grammar: the field value is `1*DIGIT`. `Number()` is
+ * LOOSER than that grammar — it accepts `0x10` (→ 16), `+5` (→ 5), `5e0`
+ * (→ 5) and `""` (→ 0) — so every value must match `1*DIGIT` exactly before
+ * the values are compared. An off-grammar value cannot delimit a body and
+ * rejects with the same typed error family as disagreeing values
+ * (`ConflictingContentLengthError`, RFC 9112 §6.3 rule 4: an unrecoverable
+ * error). Values that ARE valid agree as DECIMAL numbers, so `5` and `05`
+ * are the same length ("the same, decimal values").
+ *
+ * Empty values never reach here: both extraction stages (the byte-level scan
+ * in connection-helpers and {@link joinedContentLengthValues}) drop
+ * value-less `content-length:` lines before the decision. RFC reading chosen
+ * deliberately: a field line whose value is empty after trimming (RFC 9112
+ * §5.2 permits an empty field-value) carries NO length claim, so it is
+ * treated as absent — a lone `content-length:` line close-delimits the
+ * message, and a `5` line beside an empty line frames the body with `5` —
+ * never zero-length, which `Number("")` would have produced.
+ *
+ * `values` are the verbatim (trimmed) header values across every
+ * `content-length` line — see {@link joinedContentLengthValues} for the
+ * parser side and `extractContentLengthValues` (connection-helpers) for the
+ * classifier side.
  */
 export function classifyContentLength(values: readonly string[]): ContentLengthFraming {
     if (values.length === 0) {
         return { kind: "absent" };
     }
+    // content-length = 1*DIGIT — no sign, no exponent, no radix prefix.
+    if (!values.every((value) => /^\d+$/u.test(value))) {
+        return { kind: "conflicting", values };
+    }
     const numbers = values.map(Number);
     const length = numbers[0];
-    const agreed =
-        length !== undefined && numbers.every((n) => Number.isInteger(n) && n >= 0 && n === length);
+    const agreed = length !== undefined && numbers.every((n) => n === length);
     if (agreed && length !== undefined) {
         return { kind: "length", length };
     }

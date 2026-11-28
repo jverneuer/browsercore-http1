@@ -119,7 +119,9 @@ export interface HttpRequest {
      * interim responses are skipped silently — behaviour is identical
      * otherwise. A throwing hook rejects the request with
      * `InformationalResponseHookError` (the hook's error preserved as
-     * `cause`) and abandons the connection with a `desynchronised` close —
+     * `cause`) and abandons the connection (terminal `closed` with the
+     * `desynchronised` reason; later requests reject with the typed
+     * `ConnectionClosedError`) —
      * the exchange's final response would otherwise be mis-delivered to a
      * later request.
      */
@@ -307,10 +309,12 @@ export interface Http1Connection {
      * Outcomes that leave the byte stream at an unknown message boundary —
      * `SwitchingProtocolsError`, `TooManyInformationalResponsesError`,
      * `InformationalResponseHookError`, `UnsupportedTransferEncodingError`,
-     * `ConflictingContentLengthError` — also abandon the connection: it
-     * transitions to `closing` → `closed` with a `desynchronised` reason and
-     * every later `request()` rejects, so the poisoned exchange's bytes are
-     * never delivered to a later request.
+     * `ConflictingContentLengthError` — also abandon the connection: it goes
+     * TERMINAL, state `closed` with the `desynchronised` reason carrying the
+     * triggering error, the transport is closed underneath, and every later
+     * `request()` rejects with the typed `ConnectionClosedError`
+     * (`bytesReceived: 0`, message naming the `desynchronised` reason), so
+     * the poisoned exchange's bytes are never delivered to a later request.
      */
     request(req: HttpRequest): Promise<HttpResponse>;
 

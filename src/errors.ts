@@ -110,9 +110,11 @@ export class ChunkEncodingError extends Http1Error {
  * re-framing the message as content-length or close-delimited — is exactly
  * the mis-framing that makes a keep-alive connection read the next
  * response's bytes into this body, so the connection ABANDONS itself when
- * this error is raised: it transitions to `closing` → `closed` with a
- * `desynchronised` reason and every later `request()` rejects with
- * `ConnectionClosingError` — the un-frameable bytes are never readable again.
+ * this error is raised: it goes TERMINAL — state `closed` with the
+ * `desynchronised` reason carrying this error — the transport is closed
+ * underneath, and every later `request()` rejects with the typed
+ * `ConnectionClosedError` (`bytesReceived: 0`, message naming the
+ * `desynchronised` reason) — the un-frameable bytes are never readable again.
  */
 export class UnsupportedTransferEncodingError extends Http1Error {
     public override readonly kind = "UnsupportedTransferEncodingError" as const;
@@ -131,16 +133,18 @@ export class UnsupportedTransferEncodingError extends Http1Error {
 /**
  * Repeated `content-length` header values that do not agree on one decimal
  * byte count (RFC 9112 §6.3 rule 4: such a message must be rejected), or a
- * `content-length` value that is not a non-negative decimal integer at all
- * and therefore cannot delimit a body.
+ * `content-length` value that is not `1*DIGIT` at all (`0x10`, `+5`, `5e0`
+ * are off-grammar for `Number()`-style parsing and cannot delimit a body).
  *
  * Both framing stages consult the same `classifyContentLength` decision over
  * the same joined multi-value extraction, so duplicate lines with different
  * numbers are never resolved by first-wins or last-wins luck — the previous
  * behaviour sliced the body with one value and buffered the remainder for the
  * next request. The message cannot be framed, so the connection ABANDONS
- * itself when this error is raised (`desynchronised` close; later requests
- * reject with `ConnectionClosingError`).
+ * itself when this error is raised: it goes TERMINAL — state `closed` with
+ * the `desynchronised` reason carrying this error — and every later
+ * `request()` rejects with the typed `ConnectionClosedError` (`bytesReceived:
+ * 0`, message naming the `desynchronised` reason).
  */
 export class ConflictingContentLengthError extends Http1Error {
     public override readonly kind = "ConflictingContentLengthError" as const;
@@ -229,7 +233,11 @@ function describeTruncation(statusCode: number, truncation: ResponseTruncation):
 }
 
 /**
- * The transport closed before a complete response was received.
+ * The transport closed before a complete response was received — or a
+ * `request()` was issued on a connection that is ALREADY closed (then
+ * `bytesReceived` is 0 and `detail` names the close reason; semantically
+ * "this connection is closed, a new one is needed", which is exactly the
+ * signal @browsercore/fetch keys its transparent retry on).
  *
  * `bytesReceived` distinguishes the reuse race a caller can safely retry
  * (0 bytes — the request may never have been processed) from a mid-response
@@ -242,10 +250,11 @@ function describeTruncation(statusCode: number, truncation: ResponseTruncation):
 export class ConnectionClosedError extends Http1Error {
     public override readonly kind = "ConnectionClosedError" as const;
     /**
-     * Bytes buffered when the close arrived: 0 when nothing had been received,
-     * or the size of the partial prefix (incomplete header block or a short
-     * framed body — the latter also carries a {@link ResponseTruncatedError}
-     * with the framing detail).
+     * Bytes buffered when the close arrived: 0 when nothing had been received
+     * (including a request refused on an already-closed connection), or the
+     * size of the partial prefix (incomplete header block or a short framed
+     * body — the latter also carries a {@link ResponseTruncatedError} with the
+     * framing detail).
      *
      * The count measures the FINAL response being read, not the whole exchange:
      * interim (1xx) responses received before it are drained and discarded the
@@ -257,8 +266,14 @@ export class ConnectionClosedError extends Http1Error {
      */
     public readonly bytesReceived: number;
 
-    constructor(bytesReceived: number, options?: { cause?: Error }) {
-        super(`transport closed before response received (${bytesReceived} bytes received)`, options);
+    constructor(bytesReceived: number, options?: { cause?: Error; detail?: string }) {
+        const detail = options?.detail;
+        super(
+            detail === undefined
+                ? `transport closed before response received (${bytesReceived} bytes received)`
+                : `transport closed before response received (${bytesReceived} bytes received) — ${detail}`,
+            options,
+        );
         this.name = "ConnectionClosedError";
         this.bytesReceived = bytesReceived;
     }
@@ -283,11 +298,12 @@ export class ConnectionClosingError extends Http1Error {
  * response would hang the request waiting for a second final response this
  * protocol can never receive. The 101 header block is left unconsumed in the
  * connection buffer, and any upgraded-protocol bytes the remote sends follow
- * it — so the connection ABANDONS itself when this error is raised: it
- * transitions to `closing` → `closed` with a `desynchronised` reason, the
- * transport is closed underneath, and every later `request()` rejects with
- * `ConnectionClosingError`. The upgraded stream can never be mis-delivered
- * to a later request.
+ * it — so the connection ABANDONS itself when this error is raised: it goes
+ * TERMINAL — state `closed` with the `desynchronised` reason carrying this
+ * error — the transport is closed underneath, and every later `request()`
+ * rejects with the typed `ConnectionClosedError` (`bytesReceived: 0`,
+ * message naming the `desynchronised` reason). The upgraded stream can never
+ * be mis-delivered to a later request.
  */
 export class SwitchingProtocolsError extends Http1Error {
     public override readonly kind = "SwitchingProtocolsError" as const;
@@ -315,10 +331,11 @@ export class SwitchingProtocolsError extends Http1Error {
  * The offending (limit+1)-th interim response is left UNCONSUMED in the
  * connection buffer and the exchange's final response may still arrive after
  * it — bytes no later request may be allowed to read — so the connection
- * ABANDONS itself when this error is raised: it transitions to `closing` →
- * `closed` with a `desynchronised` reason, the transport is closed
- * underneath, and every later `request()` rejects with
- * `ConnectionClosingError`.
+ * ABANDONS itself when this error is raised: it goes TERMINAL — state
+ * `closed` with the `desynchronised` reason carrying this error — the
+ * transport is closed underneath, and every later `request()` rejects with
+ * the typed `ConnectionClosedError` (`bytesReceived: 0`, message naming the
+ * `desynchronised` reason).
  */
 export class TooManyInformationalResponsesError extends Http1Error {
     public override readonly kind = "TooManyInformationalResponsesError" as const;
@@ -351,9 +368,11 @@ export class TooManyInformationalResponsesError extends Http1Error {
  * interim response was already drained exactly, but the exchange's final
  * response may still arrive on the connection and would be mis-delivered to
  * whichever request reads next — so the connection ABANDONS itself when this
- * error is raised: it transitions to `closing` → `closed` with a
- * `desynchronised` reason and every later `request()` rejects with
- * `ConnectionClosingError`.
+ * error is raised: it goes TERMINAL — state `closed` with the
+ * `desynchronised` reason carrying this error — the transport is closed
+ * underneath, and every later `request()` rejects with the typed
+ * `ConnectionClosedError` (`bytesReceived: 0`, message naming the
+ * `desynchronised` reason).
  */
 export class InformationalResponseHookError extends Http1Error {
     public override readonly kind = "InformationalResponseHookError" as const;
