@@ -92,6 +92,16 @@ describe("createId", () => {
         const id = createId("test", shortRandom);
         expect(id.startsWith("test_")).toBe(true);
     });
+
+    it("handles an empty random buffer without throwing (bytes[0] fallback)", () => {
+        // Zero bytes exercises the bytes[0] ?? 0 fallback, which the 1-byte
+        // source above cannot reach.
+        const emptyRandom = {
+            randomBytes: () => new Uint8Array(0),
+        };
+        const id = createId("test", emptyRandom);
+        expect(id.startsWith("test_")).toBe(true);
+    });
 });
 
 describe("assertNever", () => {

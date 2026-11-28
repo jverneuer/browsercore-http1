@@ -12,6 +12,7 @@ export type Http1ErrorKind =
     | "InvalidResponseError"
     | "ContentEncodingError"
     | "ChunkEncodingError"
+    | "ResponseTruncatedError"
     | "ConnectionClosedError"
     | "ConnectionClosingError"
     | "DecodeError";
@@ -90,13 +91,100 @@ export class ChunkEncodingError extends Http1Error {
     }
 }
 
-/** The transport closed before a complete response was received. */
+/**
+ * How the body of a truncated response was framed — the two wire shapes a
+ * short read can take, discriminated on `framing` so callers can switch
+ * exhaustively instead of probing optional fields (a nullable
+ * `expected?: number` / `received?: number` pair on the error itself would
+ * make "chunked and short" unrepresentable).
+ */
+export type ResponseTruncation =
+    | {
+        readonly framing: "content-length";
+        /** The `content-length` the header block promised. */
+        readonly expected: number;
+        /** Body bytes actually received before the transport closed. */
+        readonly received: number;
+    }
+    | { readonly framing: "chunked" };
+
+/**
+ * The transport closed after the response STARTED, leaving the framed body
+ * incomplete: fewer body bytes than `content-length` promised, or a chunked
+ * body whose terminating zero-size chunk never arrived.
+ *
+ * This is a distinct failure from {@link ConnectionClosedError} on purpose:
+ * @browsercore/fetch may transparently retry a request that died before any
+ * response headers arrived (a reused keep-alive connection race), but a
+ * response that already started must surface — the request was acted on, and
+ * a silently truncated body is corruption the caller cannot detect. Such a
+ * read therefore never resolves.
+ */
+export class ResponseTruncatedError extends Http1Error {
+    public override readonly kind = "ResponseTruncatedError" as const;
+    /** Status line of the response that came up short. */
+    public readonly statusCode: number;
+    /** The framing shape the short body took — switch on `truncation.framing`. */
+    public readonly truncation: ResponseTruncation;
+    public override readonly cause: Error | undefined;
+
+    constructor(statusCode: number, truncation: ResponseTruncation, options?: { cause?: Error }) {
+        super(describeTruncation(statusCode, truncation), options);
+        this.name = "ResponseTruncatedError";
+        this.statusCode = statusCode;
+        this.truncation = truncation;
+        this.cause = options?.cause;
+    }
+}
+
+/**
+ * Build the {@link ResponseTruncatedError} message from its structured fields.
+ *
+ * The `never` guard in the default arm is the assertNever pattern inlined:
+ * `assertNever` lives in utils.js, which imports this module, so importing it
+ * here would create a module cycle (errors → utils → errors) that the lint
+ * config's `import/no-cycle` forbids. Exhaustiveness is preserved — adding a
+ * `ResponseTruncation` member without a case fails to compile because
+ * `unhandled` is no longer `never`.
+ */
+function describeTruncation(statusCode: number, truncation: ResponseTruncation): string {
+    switch (truncation.framing) {
+        case "content-length":
+            return `response truncated: transport closed after ${truncation.received} of ${truncation.expected} body bytes (status ${statusCode})`;
+        case "chunked":
+            return `chunked response truncated: transport closed before the terminating zero-size chunk (status ${statusCode})`;
+        default: {
+            const unhandled: never = truncation;
+            throw new Error(`Unhandled response truncation framing: ${JSON.stringify(unhandled)}`);
+        }
+    }
+}
+
+/**
+ * The transport closed before a complete response was received.
+ *
+ * `bytesReceived` distinguishes the reuse race a caller can safely retry
+ * (0 bytes — the request may never have been processed) from a mid-response
+ * death (partial bytes — the server was acting on the request). Chromium's
+ * transparent-retry rule keys on exactly this signal
+ * (HttpNetworkTransaction::ShouldResendRequest: resend only when the response
+ * had not started), which is why the count is part of the typed contract
+ * rather than something callers parse out of the message.
+ */
 export class ConnectionClosedError extends Http1Error {
     public override readonly kind = "ConnectionClosedError" as const;
+    /**
+     * Bytes buffered when the close arrived: 0 when nothing had been received,
+     * or the size of the partial prefix (incomplete header block or a short
+     * framed body — the latter also carries a {@link ResponseTruncatedError}
+     * with the framing detail).
+     */
+    public readonly bytesReceived: number;
 
-    constructor(options?: { cause?: Error }) {
-        super("transport closed before response received", options);
+    constructor(bytesReceived: number, options?: { cause?: Error }) {
+        super(`transport closed before response received (${bytesReceived} bytes received)`, options);
         this.name = "ConnectionClosedError";
+        this.bytesReceived = bytesReceived;
     }
 }
 

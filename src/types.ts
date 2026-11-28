@@ -31,7 +31,7 @@ export type HttpMethod =
 /**
  * What kind of body a request carries — makes the absent body unrepresentable.
  *
- * Streaming request bodies are not implemented (no PLAN step); the union is
+ * Streaming request bodies are out of scope (no PLAN step); the union is
  * closed at `empty` | `bytes`. The `default: assertNever` guard in
  * `serializeRequest` keeps this honest — adding a variant forces a compile error
  * until handled.
@@ -39,6 +39,39 @@ export type HttpMethod =
 export type HttpBodyKind =
     | { readonly kind: "empty" }
     | { readonly kind: "bytes"; readonly data: Uint8Array };
+
+/**
+ * The response-framing decision for one pass over the connection's byte buffer
+ * (RFC 9112 §6.3, RFC 9110 §9.3.3).
+ *
+ * A pure classifier in connection.ts maps (request method, buffered bytes) onto
+ * this union; the connection's read loop consumes it. Keeping the decision in
+ * one typed place is what makes a mid-response transport death classifiable:
+ * when the close arrives, the framing kind already in hand says exactly what
+ * the bytes mean — an incomplete header block or a short framed body is a dead
+ * connection (a typed error, never a resolving read), while `close-delimited`
+ * is a COMPLETE response whose body legitimately ends at the close (§6.3 item
+ * 3). Domain types live here, in the package's single source of truth.
+ */
+export type ResponseFraming =
+    /** The `\r\n\r\n` header terminator has not arrived yet. */
+    | { readonly kind: "headers-incomplete" }
+    /**
+     * HEAD / 1xx / 204 / 304 — body-less regardless of header fields; resolved
+     * on the header terminator alone.
+     */
+    | { readonly kind: "bodyless"; readonly bodyStart: number }
+    /** Body delimited by `content-length` bytes after the header block. */
+    | {
+        readonly kind: "content-length";
+        readonly bodyStart: number;
+        /** Absolute offset of the message's end in the buffer. */
+        readonly totalLength: number;
+    }
+    /** Body delimited by chunked transfer-encoding's terminating zero chunk. */
+    | { readonly kind: "chunked"; readonly bodyStart: number }
+    /** Body runs until the transport closes (no framing headers present). */
+    | { readonly kind: "close-delimited"; readonly bodyStart: number };
 
 /**
  * How header field names are cased when serialized to the wire by

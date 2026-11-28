@@ -15,8 +15,11 @@ export {
     DecodeError,
     Http1Error,
     InvalidResponseError,
+    ResponseTruncatedError,
     RedirectLimitError,
 } from "./errors.js";
+
+export { type ResponseTruncation } from "./errors.js";
 
 export {
     type Headers,

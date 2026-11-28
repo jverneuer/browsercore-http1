@@ -63,6 +63,41 @@ try {
 | `InvalidResponseError` | class | Unparseable response bytes |
 | `ContentEncodingError` | class | Unsupported/corrupt content-encoding |
 | `ChunkEncodingError` | class | Malformed chunked encoding |
+| `ConnectionClosedError` | class | Transport died before a complete response (`bytesReceived` = 0 or the partial prefix) |
+| `ResponseTruncatedError` | class | Transport died mid-body — the response had started, the framed body came up short |
+| `ResponseTruncation` | type | Discriminated union carried by `ResponseTruncatedError.truncation` (`content-length` with `expected`/`received`, or `chunked`) |
+
+## Connection death: typed errors, never a truncated body (0.2.8)
+
+When the transport dies mid-exchange, `request()` classifies the death against
+the response's framing decision (RFC 9112 §6.3) and rejects — it never resolves
+a partially-received body:
+
+- **Nothing received, or the header block is incomplete** →
+  `ConnectionClosedError` carrying `bytesReceived` (0, or the size of the
+  partial prefix). This is the signal a caller keys a transparent retry of a
+  REUSED keep-alive connection on (Chromium
+  `HttpNetworkTransaction::ShouldResendRequest`: resend only when no response
+  had started). A rejecting `transport.write()` surfaces the same way, with the
+  transport's error preserved as `cause`.
+- **Headers complete, framed body short** — fewer body bytes than
+  `content-length` promised, or a chunked body without its terminating
+  zero-size chunk — → `ResponseTruncatedError`: `statusCode` plus
+  `truncation`, either
+  `{ framing: "content-length", expected, received }` or
+  `{ framing: "chunked" }`. The response had already started, so it must
+  surface as an error: a silently short body is corruption the caller cannot
+  detect. Both errors match by `instanceof` and by their `kind` on
+  `Http1Error.kind` (`"ConnectionClosedError"` /
+  `"ResponseTruncatedError"`).
+- **Close-delimited** (no `content-length`, not chunked, and not a
+  HEAD/1xx/204/304 response): the close IS the body's end delimiter
+  (RFC 9112 §6.3 item 3), so the response resolves with the buffered bytes —
+  unchanged behaviour, not an error.
+- HEAD, 1xx, 204 and 304 responses still resolve at the header terminator
+  alone, regardless of the framing headers they carry (RFC 9110 §9.3.3).
+- After any of these failures the connection instance fails further `request()`
+  calls fast with the same closed errors — it never hangs on a dead transport.
 
 ## Dependency graph
 

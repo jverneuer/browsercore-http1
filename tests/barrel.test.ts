@@ -9,6 +9,8 @@ import {
     InvalidResponseError,
     ContentEncodingError,
     ChunkEncodingError,
+    ResponseTruncatedError,
+    ConnectionClosedError,
     serializeRequest,
     parseResponse,
     parseChunkedEncoding,
@@ -30,6 +32,8 @@ describe("barrel re-exports", () => {
         expect(InvalidResponseError).toBeTypeOf("function");
         expect(ContentEncodingError).toBeTypeOf("function");
         expect(ChunkEncodingError).toBeTypeOf("function");
+        expect(ResponseTruncatedError).toBeTypeOf("function");
+        expect(ConnectionClosedError).toBeTypeOf("function");
         expect(serializeRequest).toBeTypeOf("function");
         expect(parseResponse).toBeTypeOf("function");
         expect(parseChunkedEncoding).toBeTypeOf("function");

@@ -2,7 +2,11 @@
  * HTTP/1.1 connection implementation.
  *
  * Wires the message parser/serializer over a `@browsercore/transport` duplex byte
- * stream. Handles keep-alive via serial request/response on a single connection.
+ * stream. Handles keep-alive via serial request/response on a single connection,
+ * and classifies a mid-response transport death against the response's framing
+ * decision (RFC 9112 §6.3) so callers get typed errors
+ * (`ConnectionClosedError` / `ResponseTruncatedError`) — never a silently
+ * truncated body.
  */
 
 import {
@@ -15,6 +19,7 @@ import {
     type HttpMethod,
     type HttpRequest,
     type HttpResponse,
+    type ResponseFraming,
     systemClock,
 } from "./types.js";
 import { parseResponse, serializeRequest, parseChunkedEncoding } from "./message.js";
@@ -24,6 +29,7 @@ import {
     ConnectionClosedError,
     ConnectionClosingError,
     ContentEncodingError,
+    ResponseTruncatedError,
 } from "./errors.js";
 import {
     collectSetCookie,
@@ -37,6 +43,109 @@ import {
     materialize,
     chunkIterable,
 } from "./connection-helpers.js";
+
+/**
+ * Status code reported when a truncated response's status line never became
+ * parseable. 0 is not a valid HTTP status (RFC 9110 §15), so it can never
+ * collide with a real wire status — it unambiguously means "unknown".
+ */
+const UNKNOWN_STATUS_CODE = 0;
+
+/**
+ * The framings that can still be mid-read when the transport closes.
+ *
+ * `bodyless` resolves before any read is awaited and `close-delimited` drains
+ * in its own wait, so neither can reach the close-failure path — narrowing the
+ * union here (instead of accepting the full `ResponseFraming`) keeps
+ * `responseClosedError` free of dead defensive branches: TypeScript proves at
+ * the call site that only these three kinds can be thrown from.
+ */
+type InterruptedFraming = Extract<
+    ResponseFraming,
+    { readonly kind: "headers-incomplete" | "content-length" | "chunked" }
+>;
+
+/** Normalize an unknown promise-rejection reason into an `Error` for `cause` chains. */
+function asError(value: unknown): Error {
+    return value instanceof Error ? value : new Error(String(value));
+}
+
+/**
+ * Classify how the response in `buf` is framed — the explicit, pure framing
+ * decision `readResponse` loops on.
+ *
+ * One function, one decision: every framing fact (header completeness, the
+ * body-delimiting mechanism, the body's byte span) is derived here, once, from
+ * (method, buffered bytes). The connection's parse helpers consume the byte
+ * span this function computes instead of re-deriving framing, so classifier
+ * and parser cannot disagree about where a message ends.
+ */
+function classifyResponseFraming(method: HttpMethod, buf: Uint8Array): ResponseFraming {
+    const headerEnd = findHeaderEnd(buf);
+    if (headerEnd === -1) {
+        return { kind: "headers-incomplete" };
+    }
+    const bodyStart = headerEnd + 4;
+    const headerText = decodeAscii(buf, 0, headerEnd);
+
+    // A response to HEAD, and any 1xx/204/304, is body-less REGARDLESS of its
+    // header fields — they may describe an equivalent GET, not this message.
+    if (isBodylessResponse(method, extractStatusCode(headerText))) {
+        return { kind: "bodyless", bodyStart };
+    }
+
+    const contentLength = extractContentLength(headerText);
+    if (contentLength !== undefined) {
+        return { kind: "content-length", bodyStart, totalLength: bodyStart + contentLength };
+    }
+    if (isChunkedEncoding(headerText)) {
+        return { kind: "chunked", bodyStart };
+    }
+    return { kind: "close-delimited", bodyStart };
+}
+
+/**
+ * Read the status code out of a buffer whose header block is known complete —
+ * `bodyStart` is one past the `\r\n\r\n` terminator, so the header text ends
+ * exactly there and no second terminator scan is needed. A garbage status line
+ * yields {@link UNKNOWN_STATUS_CODE}.
+ */
+function truncatedStatusCode(buf: Uint8Array, bodyStart: number): number {
+    const headerText = decodeAscii(buf, 0, bodyStart - 4);
+    return extractStatusCode(headerText) ?? UNKNOWN_STATUS_CODE;
+}
+
+/**
+ * Build the typed failure for a transport close that interrupted a response.
+ *
+ * Pure: (framing decision, final buffer) → error. Together with
+ * {@link classifyResponseFraming} this is the whole "what did the close mean"
+ * decision:
+ *
+ * - headers never completed (including zero bytes) → ConnectionClosedError
+ *   carrying the partial byte count — the reuse-race signal
+ *   @browsercore/fetch keys its transparent retry on;
+ * - headers complete but the framed body came up short → ResponseTruncatedError:
+ *   a response that started must surface, and a short body must never resolve.
+ */
+function responseClosedError(framing: InterruptedFraming, buf: Uint8Array): ConnectionClosedError | ResponseTruncatedError {
+    switch (framing.kind) {
+        case "headers-incomplete":
+            return new ConnectionClosedError(buf.length);
+        case "content-length":
+            return new ResponseTruncatedError(truncatedStatusCode(buf, framing.bodyStart), {
+                framing: "content-length",
+                expected: framing.totalLength - framing.bodyStart,
+                received: buf.length - framing.bodyStart,
+            });
+        case "chunked":
+            return new ResponseTruncatedError(truncatedStatusCode(buf, framing.bodyStart), {
+                framing: "chunked",
+            });
+        default:
+            return assertNever(framing);
+    }
+}
 
 /** Concrete HTTP/1.1 connection. */
 export class Http1ConnectionImpl implements Http1Connection {
@@ -55,7 +164,12 @@ export class Http1ConnectionImpl implements Http1Connection {
     /** Resolvers awaiting connection close (used by `close()` to drain in-flight). */
     private closeWaiters: Array<() => void> = [];
 
-    /** Set once the transport has closed unexpectedly (remote close / error). */
+    /**
+     * Set once the transport can deliver no more bytes — via its "close" event,
+     * or after a rejected write (a failed write means the connection is dead
+     * even when no close event follows). Read by `readChunk` to fail fast
+     * instead of waiting on events that can never arrive.
+     */
     private transportClosed = false;
 
     /**
@@ -84,14 +198,7 @@ export class Http1ConnectionImpl implements Http1Connection {
             }
         });
         this.options.transport.on("close", (): void => {
-            this.transportClosed = true;
-            // Wake any pending reads so they can observe the closed transport.
-            while (this.dataWaiters.length > 0) {
-                const waiter = this.dataWaiters.shift();
-                if (waiter !== undefined) {
-                    waiter(new Uint8Array(0));
-                }
-            }
+            this.markTransportClosed();
         });
     }
 
@@ -109,7 +216,20 @@ export class Http1ConnectionImpl implements Http1Connection {
                 wireReq = this.injectCookies(req, interceptor.addCookies(this.cookieUrl(req)));
             }
             const wire = serializeRequest(wireReq);
-            await this.options.transport.write(wire);
+            try {
+                await this.options.transport.write(wire);
+            } catch (cause: unknown) {
+                // A write failure on an established connection means the
+                // connection is dead (reset socket, pool-close race). Surface
+                // the raw transport rejection as the typed close error — cause
+                // preserved for diagnostics — instead of letting a socket-level
+                // error escape as an untyped value. Marking the transport
+                // closed keeps every further request on this instance on the
+                // fast-fail path even when the transport never emits its own
+                // close event.
+                this.markTransportClosed();
+                throw new ConnectionClosedError(0, { cause: asError(cause) });
+            }
             // The request method is part of the response's framing decision
             // (RFC 9110 §9.3.3): a response to HEAD has no body regardless of
             // its header fields.
@@ -164,88 +284,69 @@ export class Http1ConnectionImpl implements Http1Connection {
     /**
      * Read bytes from the transport until a complete response is available.
      *
-     * `method` is the request method that triggered this response — a HEAD
-     * request's response is body-less by framing rules no matter what its
-     * headers claim.
+     * Each pass classifies the buffer (`classifyResponseFraming`) and either
+     * resolves, or waits for more bytes. When the transport closes first, the
+     * framing in hand decides the failure (`responseClosedError`): a response
+     * whose headers never completed is a ConnectionClosedError; one whose
+     * framed body came up short is a ResponseTruncatedError. The connection
+     * NEVER resolves a truncated body — a successful-looking response with a
+     * partially-filled Content-Length body is exactly the corruption a caller
+     * cannot detect. Only a genuinely close-delimited response (RFC 9112 §6.3
+     * item 3) resolves on the close.
      */
     private async readResponse(method: HttpMethod): Promise<HttpResponse> {
         while (true) {
-            // Sequential parse over the accumulating buffer — each pass depends on the previous read.
-            // eslint-disable-next-line no-await-in-loop
-            const parsed = await this.tryParse(method);
-            if (parsed !== undefined) {
-                return parsed;
+            const framing = classifyResponseFraming(method, this.buffer);
+            switch (framing.kind) {
+                case "headers-incomplete":
+                    break; // more bytes needed
+                case "bodyless":
+                    return this.parseHeadersOnly(framing.bodyStart);
+                case "content-length":
+                    if (this.buffer.length >= framing.totalLength) {
+                        return this.parseAndDrain(framing.totalLength);
+                    }
+                    break; // body still short — more bytes needed
+                case "chunked": {
+                    const bodyEnd = findChunkedBodyEnd(this.buffer, framing.bodyStart);
+                    if (bodyEnd !== -1) {
+                        return this.parseAndDrain(bodyEnd);
+                    }
+                    break; // terminating zero-size chunk not arrived yet
+                }
+                case "close-delimited":
+                    return this.readCloseDelimited();
+                default:
+                    return assertNever(framing);
             }
             // Sequential streaming reads from the transport; order is load-bearing.
             // eslint-disable-next-line no-await-in-loop
-            const chunk = await this.readChunk();
-            if (chunk === undefined) {
-                // Transport closed mid-response — drain what we have.
-                if (this.buffer.length > 0) {
-                    const { response } = parseResponse(this.buffer);
-                    this.buffer = this.buffer.slice(0, 0);
-                    return this.decodeBody(response);
-                }
-                throw new ConnectionClosedError();
+            if ((await this.readChunk()) === undefined) {
+                // Transport closed before this framed response could complete.
+                // TypeScript narrows `framing` to InterruptedFraming here: the
+                // bodyless and close-delimited cases returned above.
+                throw responseClosedError(framing, this.buffer);
             }
-            // The chunk was already appended to the buffer by the "data" event
-            // handler, which also woke this waiter. Nothing more to do here.
-            void chunk;
         }
     }
 
     /**
-     * Attempt to parse a complete response from the current buffer.
-     * Returns `undefined` if more bytes are needed.
-     *
-     * Framing decision (RFC 9112 §6.3, RFC 9110 §9.3.3): a response to a HEAD
-     * request, and any 1xx/204/304 response, is body-less REGARDLESS of the
-     * header fields — those headers may describe an equivalent GET, not this
-     * message. Such responses resolve on the header terminator alone; without
-     * this, a HEAD response carrying no framing headers would fall through to
-     * close-delimiting and stall a keep-alive connection until the pool
-     * timeout tears it down (issue #42).
+     * Drain a close-delimited body: no content-length, not chunked, and not a
+     * body-less-framed response — the body runs until the transport closes
+     * (RFC 9112 §6.3 item 3), so its boundary cannot be known from headers
+     * alone. Only the close can complete such a response; every read is
+     * awaited and the buffered bytes become the body when it arrives.
      */
-    private async tryParse(method: HttpMethod): Promise<HttpResponse | undefined> {
-        const headerEnd = findHeaderEnd(this.buffer);
-        if (headerEnd === -1) {
-            return undefined;
-        }
-
-        const bodyStart = headerEnd + 4;
-        const headerText = decodeAscii(this.buffer, 0, headerEnd);
-
-        if (isBodylessResponse(method, extractStatusCode(headerText))) {
-            return this.parseHeadersOnly(bodyStart);
-        }
-
-        const contentLength = extractContentLength(headerText);
-        const isChunked = isChunkedEncoding(headerText);
-
-        if (contentLength !== undefined) {
-            const totalLength = bodyStart + contentLength;
-            if (this.buffer.length < totalLength) {
-                return undefined;
+    private async readCloseDelimited(): Promise<HttpResponse> {
+        while (true) {
+            // Sequential streaming reads; the close event settles the final wait.
+            // eslint-disable-next-line no-await-in-loop
+            if ((await this.readChunk()) === undefined) {
+                const { response } = parseResponse(this.buffer);
+                this.buffer = this.buffer.slice(0, 0);
+                return this.decodeBody(response);
             }
-            const parsed = await this.parseAndDrain(totalLength);
-            return parsed;
         }
-
-        if (isChunked) {
-            const bodyEnd = findChunkedBodyEnd(this.buffer, bodyStart);
-            if (bodyEnd === -1) {
-                return undefined;
-            }
-            const parsed = await this.parseAndDrain(bodyEnd);
-            return parsed;
-        }
-
-        // No content-length and not chunked (and not a body-less HEAD/1xx/204/304
-        // response, which was resolved above) — the body runs until the transport
-        // closes, so its boundary can't be determined from headers alone. Return
-        // undefined and let `readResponse` observe the close (via `readChunk`
-        // resolving `undefined`) and drain whatever the buffer holds.
-        return undefined;
     }
 
     /**
@@ -304,6 +405,17 @@ export class Http1ConnectionImpl implements Http1Connection {
 
     /** Read one chunk from the transport, or `undefined` once it has closed. */
     private readChunk(): Promise<Uint8Array | undefined> {
+        // A waiter registered after the close already fired would otherwise
+        // sleep forever — no further events can arrive on a dead transport —
+        // so resolve immediately: a request issued on a dead connection must
+        // fail fast (typed close error), never hang.
+        if (this.transportClosed) {
+            // The `undefined` payload is the close signal itself — resolving
+            // without it would change the promise's type to `void` and break
+            // the readChunk contract.
+            // oxlint-disable-next-line unicorn/no-useless-undefined
+            return Promise.resolve(undefined);
+        }
         return new Promise((resolve: (value: Uint8Array | undefined) => void) => {
             this.dataWaiters.push((chunk: Uint8Array) => {
                 if (this.transportClosed && chunk.length === 0) {
@@ -316,6 +428,25 @@ export class Http1ConnectionImpl implements Http1Connection {
                 }
             });
         });
+    }
+
+    /**
+     * Record that the transport can deliver no more bytes, and wake every
+     * pending read so it observes the death instead of waiting on events that
+     * will never come. Invoked from the transport's "close" event and after a
+     * failed write — a write rejection means the connection is dead even if
+     * the transport never emits its own close event, and leaving other
+     * in-flight reads asleep there would hang them.
+     */
+    private markTransportClosed(): void {
+        this.transportClosed = true;
+        // Wake any pending reads so they can observe the closed transport.
+        while (this.dataWaiters.length > 0) {
+            const waiter = this.dataWaiters.shift();
+            if (waiter !== undefined) {
+                waiter(new Uint8Array(0));
+            }
+        }
     }
 
     private appendBuffer(chunk: Uint8Array): void {
