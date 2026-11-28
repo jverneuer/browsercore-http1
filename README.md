@@ -62,22 +62,41 @@ try {
 | `ContentLengthFraming` | type | Discriminated result of `classifyContentLength()` (`absent` / `length` / `conflicting` with the offending values) |
 | `parseChunkedEncoding()` | function | Decode a chunked body stream |
 | `decompressBody()` | function | Decode a `content-encoding` body |
-| `followRedirects()` | function | Standalone redirect-following helper |
+| `followRedirects()` | function | Standalone redirect-following helper (`303` → GET with the body stripped; `301`/`302`/`307`/`308` preserve method and body; stops at a missing `Location`, the redirect limit, or a repeated URL) |
 | `Http1Error` | class | Base typed error |
-| `RedirectLimitError` | class | Redirect chain exceeded |
+| `RedirectLimitError` | class | Redirect chain exceeded (limit or a repeated URL — the visited trail is carried) |
 | `InvalidResponseError` | class | Unparseable response bytes |
 | `ContentEncodingError` | class | Unsupported/corrupt content-encoding |
 | `ChunkEncodingError` | class | Malformed chunked encoding |
 | `UnsupportedTransferEncodingError` | class | `transfer-encoding` whose final coding is not `chunked` — the body cannot be delimited safely |
 | `ConnectionClosedError` | class | Transport died before a complete response, or a request was issued on an already-closed connection (`bytesReceived` = 0 or the partial prefix) |
+| `ConnectionClosingError` | class | A request was issued while the connection is draining (`closing`) — no new requests allowed |
 | `ResponseTruncatedError` | class | Transport died mid-body — the response had started, the framed body came up short |
 | `ResponseTruncation` | type | Discriminated union carried by `ResponseTruncatedError.truncation` (`content-length` with `expected`/`received`, or `chunked`) |
 | `SwitchingProtocolsError` | class | `101 Switching Protocols` received — an upgraded protocol would own the connection |
 | `TooManyInformationalResponsesError` | class | More than 10 interim (1xx) responses in a row before the final response |
 | `InformationalResponseHookError` | class | The request's `onInformationalResponse` hook threw (hook's error preserved as `cause`) |
 | `ConflictingContentLengthError` | class | `content-length` lines disagreeing on the byte count, or an off-grammar value (RFC 9112 §6.3 rule 4) |
+| `DecodeError` | class | ASCII decode out-of-bounds guard (carries the `index`) |
+| `formatHeaderName()` | function | Case a header field name per `HeaderCasing` |
+| `HeaderCasing` | literal union | Wire casing of request header names: `lowercase` (default) / `title` / `original` |
+| `Headers` | type alias | Alias of `ParsedHeaders` |
+| `StartLine` | discriminated union | Parsed request or status start-line |
+| `ParseResponseOptions` | interface | Options for `parseResponse()` (`headerTerminated` skips body framing for HEAD/1xx/204/304 messages) |
+| `ParseResponseResult` | interface | `parseResponse()` result: `response` plus `bytesConsumed` for keep-alive draining |
+| `ContentEncoding` | literal union | `gzip` / `deflate` / `br` — the decodable `content-encoding` values |
+| `isSupportedContentEncoding()` | function | Whether a `content-encoding` value is decodable here |
+| `DecompressionProvider` | interface | The injected decompression seam: `decompress(data, encoding): Uint8Array` |
+| `isRedirectStatus()` | function | Whether a status triggers redirect handling |
+| `RedirectStatusCode` | literal union | `301` / `302` / `303` / `307` / `308` |
+| `resolveRedirectUrl()` | function | Resolve a `Location` value against the current absolute URL |
+| `FollowRedirectsOptions` | interface | Options for `followRedirects()` (`maxRedirects`, default 20) |
+| `Http1ConnectionId` | branded type | Opaque connection identifier |
+| `CookieUrl` | interface | The URL subset (host/path/protocol) a `CookieInterceptor` matches and stores against |
+| `assertNever()` | function | Exhaustiveness check for discriminated-union switches |
+| `nodeRandomSource` | constant | Default `RandomSource` (backed by `node:crypto.randomBytes`) |
 
-## Connection death: typed errors, never a truncated body (0.2.8)
+## Connection death: typed errors, never a truncated body
 
 When the transport dies mid-exchange, `request()` classifies the death against
 the response's framing decision (RFC 9112 §6.3) and rejects — it never resolves
