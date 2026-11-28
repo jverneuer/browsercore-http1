@@ -228,25 +228,40 @@ describe("body-less response framing (RFC 9110 §9.3.3 / RFC 9112 §6.3)", () =>
         await conn.close();
     });
 
-    it("treats a 1xx interim response as body-less and stays frame-synced", async () => {
-        // 1xx responses are terminated by the first empty line after the
-        // header fields (RFC 9112 §6.3) — resolve immediately, never wait.
+    it("skips a 1xx interim response and resolves request() with the final response, staying frame-synced", async () => {
+        // Re-pinned for the interim-skip fix: a 1xx is terminated by its
+        // header block (RFC 9112 §6.3 item 1) but is NOT the final response
+        // (RFC 9110 §15.3) — request() must consume it and resolve with the
+        // FINAL response only. The previous behaviour resolved with the 100
+        // itself and left the real 200 buffered for the NEXT request — a
+        // response mix-up on the keep-alive connection.
         const transport = new FramingTransport();
         transport.queueResponse(rawResponse("HTTP/1.1 100 Continue", {}));
-        transport.queueResponse(GET_WITH_BODY);
         const conn = await connectHttp1({ transport });
 
-        const start = performance.now();
-        const interim = await conn.request(getReq());
-        expect(performance.now() - start).toBeLessThan(1000);
-        expect(interim.statusCode).toBe(100);
-        expect(interim.body.length).toBe(0);
+        const pending = conn.request(getReq());
+        // The 100 is emitted from the request's own write (microtask); the
+        // final response follows on the wire once the server finishes.
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        transport.pushData(GET_WITH_BODY);
 
-        // The interim response was drained exactly; the final response that
-        // follows on the wire parses cleanly as the next message.
-        const final = await conn.request(getReq());
+        const start = performance.now();
+        const final = await pending;
+        expect(performance.now() - start).toBeLessThan(1000);
         expect(final.statusCode).toBe(200);
         expect(dec(final.body)).toBe("hello");
+        // Exactly one request was written — the final response was not left
+        // behind for some later request to steal.
+        expect(transport.written.length).toBe(1);
+        expect(conn.state).toEqual({ state: "idle" });
+
+        // The interim response was drained exactly; the same connection
+        // keeps serving each request its own response.
+        const next = conn.request(getReq("/after"));
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        transport.pushData(GET_WITH_BODY);
+        expect(dec((await next).body)).toBe("hello");
+        expect(transport.written.length).toBe(2);
         await conn.close();
     });
 

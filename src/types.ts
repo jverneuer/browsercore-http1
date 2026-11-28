@@ -60,7 +60,20 @@ export type ResponseFraming =
      * HEAD / 1xx / 204 / 304 — body-less regardless of header fields; resolved
      * on the header terminator alone.
      */
-    | { readonly kind: "bodyless"; readonly bodyStart: number }
+    | {
+        readonly kind: "bodyless";
+        readonly bodyStart: number;
+        /**
+         * The status extracted while deciding bodylessness (0 when the status
+         * line was unparseable — only possible for HEAD, whose bodylessness
+         * is method-derived). Carried on the decision so `readResponse`'s
+         * interim-skip loop can tell a final bodyless response (HEAD/204/304)
+         * from a 1xx interim one (drained and skipped) and from `101` —
+         * without re-deriving the status per loop pass and drifting from the
+         * classifier's extraction.
+         */
+        readonly statusCode: number;
+    }
     /** Body delimited by `content-length` bytes after the header block. */
     | {
         readonly kind: "content-length";
@@ -97,6 +110,18 @@ export interface HttpRequest {
      * `lowercase` for backward compatibility when omitted.
      */
     readonly headerCasing?: HeaderCasing;
+    /**
+     * Optional progress hook for interim (1xx) responses received before the
+     * final one (RFC 9110 §15.3) — e.g. `103 Early Hints` from a CDN or `100
+     * Continue`. Invoked synchronously, once per interim response, with its
+     * status code and parsed headers, before the connection reads on;
+     * `request()` still resolves with the FINAL response only. When absent,
+     * interim responses are skipped silently — behaviour is identical
+     * otherwise. A throwing hook rejects the request with
+     * `InformationalResponseHookError` (the hook's error preserved as
+     * `cause`).
+     */
+    readonly onInformationalResponse?: InformationalResponseHook;
 }
 
 /** A single parsed header pair, in wire order (no framing detail). */
@@ -230,6 +255,12 @@ export interface HttpResponse {
     readonly body: Uint8Array;
 }
 
+/**
+ * Progress hook for interim (1xx) responses (RFC 9110 §15.3) — the shape of
+ * {@link HttpRequest.onInformationalResponse}.
+ */
+export type InformationalResponseHook = (statusCode: number, headers: ParsedHeaders) => void;
+
 /** Why an HTTP/1.1 connection was closed. */
 export type Http1CloseReason =
     | { readonly kind: "client_close" }
@@ -252,8 +283,12 @@ export interface Http1Connection {
     readonly state: Http1ConnectionState;
 
     /**
-     * Send a request and await the full response. Resolves when the response
-     * headers + body have been read and decoded (per content-encoding).
+     * Send a request and await the full response. Resolves when the FINAL
+     * response's headers + body have been read and decoded (per
+     * content-encoding). Interim (1xx) responses received before the final
+     * one (RFC 9110 §15.3) are drained, optionally reported via
+     * `HttpRequest.onInformationalResponse`, and skipped — except `101
+     * Switching Protocols`, which rejects with `SwitchingProtocolsError`.
      */
     request(req: HttpRequest): Promise<HttpResponse>;
 

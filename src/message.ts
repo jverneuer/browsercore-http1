@@ -13,7 +13,7 @@ import {
     type ParsedHeaders,
     ParsedHeadersImpl,
 } from "./types.js";
-import { InvalidResponseError, ChunkEncodingError } from "./errors.js";
+import { InvalidResponseError, ChunkEncodingError, UnsupportedTransferEncodingError } from "./errors.js";
 import { assertNever, decodeAscii, consumeTrailers } from "./utils.js";
 
 /** The start-line of an HTTP/1.1 message — discriminated by direction. */
@@ -31,6 +31,79 @@ export type Headers = ParsedHeaders;
 export interface ParseResponseResult {
     readonly response: HttpResponse;
     readonly bytesConsumed: number;
+}
+
+/**
+ * The transfer-encoding framing decision for one response
+ * (RFC 9112 §6.1/§6.3).
+ *
+ * This is THE single source of truth shared by the connection's framing
+ * classifier and `parseResponse`. Before it existed the two stages
+ * disagreed — the classifier gave content-length precedence while the parser
+ * decoded chunked — so a response carrying BOTH headers was framed one way
+ * and decoded the other, mis-framing the message and desyncing keep-alive
+ * (RFC 9112 §6.3 rule 3: Transfer-Encoding overrides Content-Length).
+ */
+export type TransferEncodingFraming =
+    /** No `transfer-encoding` header — content-length or close-delimiting frames the body. */
+    | { readonly kind: "absent" }
+    /** The final coding is `chunked` (case-insensitive) — chunk framing delimits the body. */
+    | { readonly kind: "chunked" }
+    /**
+     * A transfer coding this client cannot decode is present. The body's end
+     * cannot be determined safely — the message must be rejected
+     * (`UnsupportedTransferEncodingError`), never re-framed.
+     */
+    | { readonly kind: "unsupported"; readonly coding: string };
+
+/**
+ * Decide how a `transfer-encoding` header value frames the response body.
+ *
+ * Rules (RFC 9112 §6.1/§6.3): only a FINAL `chunked` coding frames the
+ * message chunked; that is also the only transfer coding an HTTP/1.1
+ * recipient can decode. Anything else — `gzip`, `identity`, an empty value,
+ * or a list where chunked is not final (`chunked, gzip`) — is unsupported,
+ * because the last coding is what delimits the body. `chunked, chunked` is
+ * rejected too: RFC 9112 §6.1 forbids applying chunked more than once, and
+ * decoding a single layer would silently leave the inner chunk framing as
+ * garbage bytes inside the body.
+ *
+ * Consumed by `parseResponse` and by the connection's framing classifier —
+ * both call this function, so they cannot disagree.
+ */
+export function classifyTransferEncoding(headerValue: string | undefined): TransferEncodingFraming {
+    if (headerValue === undefined) {
+        return { kind: "absent" };
+    }
+    const codings = headerValue
+        .split(",")
+        .map((token) => token.trim().toLowerCase())
+        .filter((token) => token !== "");
+    // split always yields at least one element; the filter can empty the list
+    // (e.g. an empty header value), and an empty list has no final coding.
+    const finalCoding = codings.at(-1);
+    const chunkedCount = codings.filter((coding) => coding === "chunked").length;
+    if (finalCoding === "chunked" && chunkedCount === 1) {
+        return { kind: "chunked" };
+    }
+    return { kind: "unsupported", coding: headerValue.trim() };
+}
+
+/**
+ * Options narrowing what `parseResponse` may assume about the message.
+ */
+export interface ParseResponseOptions {
+    /**
+     * The caller has established (RFC 9110 §9.3.3 / RFC 9112 §6.3) that this
+     * message is terminated by its header block — a response to HEAD, or a
+     * 1xx/204/304 response. Body framing is then skipped entirely: the
+     * transfer-encoding/content-length headers such a response carries
+     * describe what an equivalent GET would carry, never this message, so a
+     * hostile `transfer-encoding: gzip` must not derail a header-only drain
+     * with {@link UnsupportedTransferEncodingError}. The caller passes only
+     * the terminated message's bytes (the connection pre-slices the buffer).
+     */
+    readonly headerTerminated?: boolean;
 }
 
 /**
@@ -95,9 +168,17 @@ export function serializeRequest(req: HttpRequest): Uint8Array {
  * Returns the parsed response plus the number of bytes consumed so the caller
  * can drain the buffer before the next message (keep-alive).
  *
+ * The body's framing follows the shared `classifyTransferEncoding` decision —
+ * the same one the connection's framing classifier applies — so a response
+ * carrying both `transfer-encoding` and `content-length` is sliced chunked
+ * (Transfer-Encoding overrides Content-Length, RFC 9112 §6.3) and a response
+ * with a non-chunked final coding is rejected, never silently re-framed.
+ *
  * @throws {InvalidResponseError} if the bytes cannot be parsed as a response.
+ * @throws {UnsupportedTransferEncodingError} if the transfer-encoding's final
+ *     coding is not chunked (unless `headerTerminated` skips body framing).
  */
-export function parseResponse(buf: Uint8Array): ParseResponseResult {
+export function parseResponse(buf: Uint8Array, options?: ParseResponseOptions): ParseResponseResult {
     const text = decodeAscii(buf, 0, buf.length);
     const headerEnd = text.indexOf("\r\n\r\n");
     if (headerEnd === -1) {
@@ -137,18 +218,39 @@ export function parseResponse(buf: Uint8Array): ParseResponseResult {
         pairs.push({ name, value });
     }
     const headers = new ParsedHeadersImpl(pairs);
-    const contentLengthHeader = headers.get("content-length");
-    const transferEncoding = headers.get("transfer-encoding");
     let body: Uint8Array;
-    if (transferEncoding !== undefined && transferEncoding.includes("chunked")) {
-        // Chunked decoding is handled by parseChunkedEncoding — here we just
-        // return the raw body bytes for the caller to feed through that.
+    if (options?.headerTerminated === true) {
+        // Header-terminated message (HEAD/1xx/204/304): its framing headers
+        // describe an equivalent GET, never this message — body framing is
+        // not consulted and cannot throw. The connection hands only the
+        // terminated message's bytes here, so the remainder is empty.
         body = buf.slice(bodyStart);
-    } else if (headers.has("content-length")) {
-        const contentLength = Number(contentLengthHeader);
-        body = buf.slice(bodyStart, bodyStart + contentLength);
     } else {
-        body = buf.slice(bodyStart);
+        const transferFraming = classifyTransferEncoding(headers.get("transfer-encoding"));
+        switch (transferFraming.kind) {
+            case "chunked":
+                // Chunked decoding is handled by parseChunkedEncoding — here we
+                // just return the raw body bytes for the caller to feed
+                // through that. Chunked wins over content-length (RFC 9112
+                // §6.3) — the classifier frames the same bytes the same way.
+                body = buf.slice(bodyStart);
+                break;
+            case "absent": {
+                const contentLengthHeader = headers.get("content-length");
+                body = headers.has("content-length")
+                    ? buf.slice(bodyStart, bodyStart + Number(contentLengthHeader))
+                    : buf.slice(bodyStart);
+                break;
+            }
+            case "unsupported":
+                // The framing classifier consults the SAME decision, so both
+                // stages reject together — a body that cannot be delimited
+                // safely is never silently re-framed as content-length or
+                // close-delimited (that disagreement was the mis-framing bug).
+                throw new UnsupportedTransferEncodingError(transferFraming.coding);
+            default:
+                return assertNever(transferFraming);
+        }
     }
     const response: HttpResponse = {
         statusCode,

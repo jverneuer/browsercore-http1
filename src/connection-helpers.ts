@@ -3,11 +3,14 @@
  *
  * Pure scanning/decoding functions over raw response bytes — factored out of
  * `connection.ts` so the connection class stays focused on lifecycle and
- * request/response orchestration. None of these are exported; they are
- * consumed solely by the connection implementation.
+ * request/response orchestration. These are package-internal (not re-exported
+ * from index.ts). Framing INTERPRETATION lives in message.ts
+ * (`classifyTransferEncoding`) — the helpers here only extract the raw header
+ * values so the one framing decision cannot be duplicated or drift.
  */
 
 import type { Http1CloseReason, HttpMethod, ParsedHeaders } from "./types.js";
+import { classifyTransferEncoding } from "./message.js";
 import { assertNever, decodeAscii, consumeTrailers } from "./utils.js";
 
 /** Find the offset of the `\r\n\r\n` header terminator, or -1 if not present. */
@@ -35,14 +38,27 @@ export function extractContentLength(headerText: string): number | undefined {
     return value === undefined ? undefined : Number(value);
 }
 
+/**
+ * Extract the raw `transfer-encoding` field value from a header block, or
+ * `undefined` if absent. The value is NOT interpreted here — it is handed to
+ * `classifyTransferEncoding` (message.ts), the single framing decision, so
+ * this extraction cannot grow its own notion of what a TE value means.
+ */
+export function extractTransferEncoding(headerText: string): string | undefined {
+    const match = /(?:^|\n)transfer-encoding:\s*([^\r\n]+)/iu.exec(headerText);
+    // The value is handed to classifyTransferEncoding uninterpreted; when the
+    // regex matches, group 1 participated (`[^\r\n]+` needs at least one
+    // char), so the index signature's `string | undefined` IS the contract.
+    return match === null ? undefined : match[1];
+}
+
 /** Whether the response uses chunked transfer-encoding. */
 export function isChunkedEncoding(headerText: string): boolean {
-    const match = /(?:^|\n)transfer-encoding:\s*([^\r\n]+)/iu.exec(headerText);
-    if (match === null) {
-        return false;
-    }
-    const value = match[1];
-    return value !== undefined && value.toLowerCase().includes("chunked");
+    // Delegates to the shared decision so this predicate cannot disagree with
+    // parseResponse or the framing classifier. Note the semantics this pins:
+    // only a FINAL chunked coding counts — `chunked, gzip` is unsupported
+    // (the last coding is what delimits the body), not "contains chunked".
+    return classifyTransferEncoding(extractTransferEncoding(headerText)).kind === "chunked";
 }
 
 /**
@@ -79,6 +95,23 @@ export function isBodylessResponse(method: HttpMethod, statusCode: number | unde
         return false;
     }
     return (statusCode >= 100 && statusCode < 200) || statusCode === 204 || statusCode === 304;
+}
+
+/**
+ * Whether a status is an interim (1xx) response the connection can consume
+ * and skip: `request()` must resolve with the FINAL response only
+ * (RFC 9110 §15.3), so 100/102/103/etc. are drained and read past.
+ *
+ * 101 is excluded on purpose: it is a FINAL response that hands the byte
+ * stream to an upgraded protocol (RFC 9110 §15.3.2) — skipping it as interim
+ * would hang the request waiting for a second final response this protocol
+ * can never receive, so it rejects with `SwitchingProtocolsError` instead.
+ * The status-based check is method-independent on purpose: a `103 Early
+ * Hints` before a HEAD's final 200 is still interim (RFC 9110 §15.3 applies
+ * to every request method).
+ */
+export function isInterimStatus(statusCode: number): boolean {
+    return statusCode >= 100 && statusCode < 200 && statusCode !== 101;
 }
 
 /**
