@@ -62,22 +62,41 @@ try {
 | `ContentLengthFraming` | type | Discriminated result of `classifyContentLength()` (`absent` / `length` / `conflicting` with the offending values) |
 | `parseChunkedEncoding()` | function | Decode a chunked body stream |
 | `decompressBody()` | function | Decode a `content-encoding` body |
-| `followRedirects()` | function | Standalone redirect-following helper |
+| `followRedirects()` | function | Standalone redirect-following helper (`303` → GET with the body stripped; `301`/`302`/`307`/`308` preserve method and body; stops at a missing `Location`, the redirect limit, or a repeated URL) |
 | `Http1Error` | class | Base typed error |
-| `RedirectLimitError` | class | Redirect chain exceeded |
+| `RedirectLimitError` | class | Redirect chain exceeded (limit or a repeated URL — the visited trail is carried) |
 | `InvalidResponseError` | class | Unparseable response bytes |
 | `ContentEncodingError` | class | Unsupported/corrupt content-encoding |
 | `ChunkEncodingError` | class | Malformed chunked encoding |
 | `UnsupportedTransferEncodingError` | class | `transfer-encoding` whose final coding is not `chunked` — the body cannot be delimited safely |
 | `ConnectionClosedError` | class | Transport died before a complete response, or a request was issued on an already-closed connection (`bytesReceived` = 0 or the partial prefix) |
+| `ConnectionClosingError` | class | A request was issued while the connection is draining (`closing`) — no new requests allowed |
 | `ResponseTruncatedError` | class | Transport died mid-body — the response had started, the framed body came up short |
 | `ResponseTruncation` | type | Discriminated union carried by `ResponseTruncatedError.truncation` (`content-length` with `expected`/`received`, or `chunked`) |
 | `SwitchingProtocolsError` | class | `101 Switching Protocols` received — an upgraded protocol would own the connection |
 | `TooManyInformationalResponsesError` | class | More than 10 interim (1xx) responses in a row before the final response |
 | `InformationalResponseHookError` | class | The request's `onInformationalResponse` hook threw (hook's error preserved as `cause`) |
 | `ConflictingContentLengthError` | class | `content-length` lines disagreeing on the byte count, or an off-grammar value (RFC 9112 §6.3 rule 4) |
+| `DecodeError` | class | ASCII decode out-of-bounds guard (carries the `index`) |
+| `formatHeaderName()` | function | Case a header field name per `HeaderCasing` |
+| `HeaderCasing` | literal union | Wire casing of request header names: `lowercase` (default) / `title` / `original` |
+| `Headers` | type alias | Alias of `ParsedHeaders` |
+| `StartLine` | discriminated union | Parsed request or status start-line |
+| `ParseResponseOptions` | interface | Options for `parseResponse()` (`headerTerminated` skips body framing for HEAD/1xx/204/304 messages) |
+| `ParseResponseResult` | interface | `parseResponse()` result: `response` plus `bytesConsumed` for keep-alive draining |
+| `ContentEncoding` | literal union | `gzip` / `deflate` / `br` — the decodable `content-encoding` values |
+| `isSupportedContentEncoding()` | function | Whether a `content-encoding` value is decodable here |
+| `DecompressionProvider` | interface | The injected decompression seam: `decompress(data, encoding): Uint8Array` |
+| `isRedirectStatus()` | function | Whether a status triggers redirect handling |
+| `RedirectStatusCode` | literal union | `301` / `302` / `303` / `307` / `308` |
+| `resolveRedirectUrl()` | function | Resolve a `Location` value against the current absolute URL |
+| `FollowRedirectsOptions` | interface | Options for `followRedirects()` (`maxRedirects`, default 20) |
+| `Http1ConnectionId` | branded type | Opaque connection identifier |
+| `CookieUrl` | interface | The URL subset (host/path/protocol) a `CookieInterceptor` matches and stores against |
+| `assertNever()` | function | Exhaustiveness check for discriminated-union switches |
+| `nodeRandomSource` | constant | Default `RandomSource` (Web Crypto `getRandomValues`, via `@browsercore/transport`'s `createRandomSource`) |
 
-## Connection death: typed errors, never a truncated body (0.2.8)
+## Connection death: typed errors, never a truncated body
 
 When the transport dies mid-exchange, `request()` classifies the death against
 the response's framing decision (RFC 9112 §6.3) and rejects — it never resolves
@@ -103,20 +122,18 @@ a partially-received body:
 - **Close-delimited** (no `content-length`, not chunked, and not a
   HEAD/1xx/204/304 response): the close IS the body's end delimiter
   (RFC 9112 §6.3 item 3), so the response resolves with the buffered bytes —
-  unchanged behaviour, not an error.
-- HEAD, 1xx, 204 and 304 responses still resolve at the header terminator
+  a complete response, not an error.
+- HEAD, 1xx, 204 and 304 responses resolve at the header terminator
   alone, regardless of the framing headers they carry (RFC 9110 §9.3.3).
 - After any of these failures the connection instance fails further `request()`
   calls fast with the same closed errors — it never hangs on a dead transport.
 
-### Interim (1xx) responses and Transfer-Encoding precedence (0.2.8)
+### Interim (1xx) responses and Transfer-Encoding precedence
 
 - **Interim responses are consumed and skipped** (RFC 9110 §15.3): `100
   Continue`, `103 Early Hints` and every other 1xx except `101` are drained
   exactly (a 1xx is terminated by its header block, RFC 9112 §6.3 item 1) and
-  `request()` resolves with the FINAL response only. Resolving with the
-  interim — the previous behaviour — left the real response buffered for the
-  NEXT request on the keep-alive connection: a response mix-up. More than 10
+  `request()` resolves with the FINAL response only. More than 10
   interim responses in a row reject with `TooManyInformationalResponsesError`.
   `101 Switching Protocols` is a FINAL response that hands the byte stream to
   an upgraded protocol this client cannot honor, so it rejects with
@@ -134,8 +151,7 @@ a partially-received body:
   `UnsupportedTransferEncodingError` and `ConflictingContentLengthError` all
   leave the byte stream at an unknown message boundary — the poisoned
   exchange's remaining bytes would otherwise be handed to whichever request
-  reads next (the next request used to RESOLVE with the previous exchange's
-  final response). The connection therefore abandons itself: it goes terminal,
+  reads next. The connection therefore abandons itself: it goes terminal,
   `closed` with a `desynchronised` close reason carrying the triggering error,
   the transport is closed underneath, and every later `request()` rejects with
   the typed `ConnectionClosedError` (`bytesReceived: 0`, message naming the
@@ -146,9 +162,7 @@ a partially-received body:
   every `transfer-encoding` header line, comma-joined (RFC 9112 §5.3), so a
   value split or duplicated across lines cannot read differently at each
   stage. A response carrying both headers is framed chunked AND decoded
-  chunked — previously the classifier cut the body at `content-length` while
-  the parser decoded chunked, corrupting keep-alive framing in both
-  directions. A `transfer-encoding` whose final coding is not `chunked`
+  chunked. A `transfer-encoding` whose final coding is not `chunked`
   (e.g. `gzip`, or `chunked` applied more than once) rejects with
   `UnsupportedTransferEncodingError` before any body byte is consumed — never
   silently re-framed as content-length or close-delimited. HEAD/1xx/204/304
@@ -156,12 +170,11 @@ a partially-received body:
   hostile `transfer-encoding: gzip`) never trigger the rejection.
 - **Conflicting or off-grammar Content-Length is rejected** (RFC 9112 §6.3
   rule 4): both stages run `classifyContentLength()` over every
-  `content-length` line. The value must be `1*DIGIT` — `Number()`-style
-  leniency (`0x10` → 16, `+5` → 5, `5e0` → 5) is gone — and lines whose
+  `content-length` line. The value must match `1*DIGIT` exactly —
+  `Number()`-style leniency would accept `0x10`, `+5` or `5e0`, so every
+  value is grammar-checked before the lines are compared — and lines whose
   values disagree on one decimal byte count reject with
-  `ConflictingContentLengthError`. Previously the classifier took the first
-  value while the parser took the last: the body was sliced with one number
-  and the remainder stayed in the keep-alive buffer. Duplicates agreeing on
+  `ConflictingContentLengthError`. Duplicates agreeing on
   the same decimal value (`5` and `05`) remain legal, and a value-less
   `content-length:` line carries no length claim (treated as absent: a lone
   empty line close-delimits the message; beside a `5` line it frames the body
@@ -176,26 +189,24 @@ a partially-received body:
 
 ```
 @browsercore/http1
-  └─ @browsercore/compression
-  └─ @browsercore/contracts
+  ├─ @browsercore/contracts
   └─ @browsercore/transport
-        └─ node:net / node:dns / node:crypto
 ```
 
-`@browsercore/compression` wraps `node:zlib`, and http1 calls it rather than
-opening `node:zlib` itself. http1 also does NOT import `node:events`: event
-emission is composed exclusively through the injected `EventProvider` on the
-`Transport` it consumes (browsersmith, the composition root, provides the
-runtime backend). `@browsercore/contracts` supplies the canonical
-`Clock` injected via `Http1Options.clock` (see below).
+http1 never imports `node:*` builtins. Content-encoding decompression goes
+through the injected `DecompressionProvider` (`@browsercore/fetch` supplies
+the `@browsercore/compression`-backed one; without it an encoded response
+rejects with `ContentEncodingError`). Event emission is composed exclusively
+through the injected `EventProvider` on the `Transport` it consumes, and
+`@browsercore/contracts` supplies the canonical `Clock` injected via
+`Http1Options.clock` (see below) — browsersmith, the composition root,
+provides the runtime backends.
 
-## Canonical Clock (0.2.6)
+## Canonical Clock
 
-Since 0.2.6 the `clock` option is typed as the canonical `Clock` from
+The `clock` option is typed as the canonical `Clock` from
 `@browsercore/contracts`, the single time interface every protocol package
-injects (the replaceability audit's five package-local Clock shapes are being
-collapsed onto it). The local `{ now(): number }` subset http1 used to declare
-is gone; the full canonical surface is:
+injects. The full canonical surface:
 
 - `now()`, wall-clock epoch ms (timestamps, ids)
 - `monotonic()`, monotonic ms (elapsed/deadline math; never compare against `now()`)
@@ -203,29 +214,30 @@ is gone; the full canonical surface is:
 - `setTimeout(ms, fn)` / `clearTimeout(handle)`, ms-first one-shot timers with
   an opaque `TimerHandle`
 
-http1 itself only reads `now()` (connection ids); timers and monotonic time
-are available from the same seam for future deadline logic. The default
+http1 itself reads only `now()` (connection ids); `monotonic()`, `sleep()`
+and the timers are part of the same injected seam. The default
 `systemClock` delegates to the platform globals (`Date.now()`,
-`performance.now()`, global timers) and implements the full shape, so callers
-that previously passed a bare `{ now(): number }` object must widen it (import
-`Clock` from `@browsercore/contracts`).
+`performance.now()`, global timers) and implements the full shape.
 
-## Platform threading
+## Options
 
-`Http1Options` accepts an optional `platform?: Platform` field. When supplied,
-any service not passed as an individual field is resolved from the Platform
-composition root:
+`Http1Options` fields and what `connectHttp1()` does with them:
 
-| Option field | Resolved from |
-| --- | --- |
-| `decompressionProvider` | `platform.compression` |
-| `clock` | `platform.time` (the `Time` alias of the canonical `Clock`) |
+| Option | Default | Purpose |
+| --- | --- | --- |
+| `transport` | required | The underlying byte-stream transport (already connected) |
+| `clock` | `systemClock` | The canonical `Clock` (see above); read for connection ids |
+| `random` | `nodeRandomSource` | Source of connection-id entropy |
+| `cookieInterceptor` | absent | Cookie-jar seam: `addCookies` runs before each request is serialized, `storeCookies` after each response is parsed; absent means requests pass through unchanged |
+| `decompressionProvider` | absent | Content-encoding backend; absent + encoded response → `ContentEncodingError` |
+| `maxRedirects`, `followRedirects`, `headersEncoder` | — | Declared on the type; no code path reads them |
 
-Individual fields always take precedence, so existing callers that pass
-`decompressionProvider`/`clock` directly keep working unchanged. This is the
-migration path toward DI through Platform: callers move from passing individual
-service fields to threading a single Platform (assembled by `browsersmith`) through
-every protocol package. See `@browsercore/contracts` for the `Platform` interface.
+http1 never auto-follows redirects: `followRedirects()` is a standalone
+helper (its own `FollowRedirectsOptions.maxRedirects` defaults to 20, with
+URL-trail loop detection), and `@browsercore/fetch` implements its own
+cross-origin redirect handling on top of `request()`. See
+`@browsercore/contracts` for the `Platform` interface that composition roots
+thread into protocol packages.
 
 ## Position in BrowserCore
 
