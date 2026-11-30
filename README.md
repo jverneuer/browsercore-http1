@@ -64,16 +64,16 @@ try {
 | `decompressBody()` | function | Decode a `content-encoding` body |
 | `followRedirects()` | function | Standalone redirect-following helper (`303` → GET with the body stripped; `301`/`302`/`307`/`308` preserve method and body; stops at a missing `Location`, the redirect limit, or a repeated URL) |
 | `Http1Error` | class | Base typed error |
-| `RedirectLimitError` | class | Redirect chain exceeded (limit or a repeated URL — the visited trail is carried) |
+| `RedirectLimitError` | class | Redirect chain exceeded (limit or a repeated URL; the visited trail is carried) |
 | `InvalidResponseError` | class | Unparseable response bytes |
 | `ContentEncodingError` | class | Unsupported/corrupt content-encoding |
 | `ChunkEncodingError` | class | Malformed chunked encoding |
-| `UnsupportedTransferEncodingError` | class | `transfer-encoding` whose final coding is not `chunked` — the body cannot be delimited safely |
+| `UnsupportedTransferEncodingError` | class | `transfer-encoding` whose final coding is not `chunked`: the body cannot be delimited safely |
 | `ConnectionClosedError` | class | Transport died before a complete response, or a request was issued on an already-closed connection (`bytesReceived` = 0 or the partial prefix) |
-| `ConnectionClosingError` | class | A request was issued while the connection is draining (`closing`) — no new requests allowed |
-| `ResponseTruncatedError` | class | Transport died mid-body — the response had started, the framed body came up short |
+| `ConnectionClosingError` | class | A request was issued while the connection is draining (`closing`); no new requests allowed |
+| `ResponseTruncatedError` | class | Transport died mid-body; the response had started, the framed body came up short |
 | `ResponseTruncation` | type | Discriminated union carried by `ResponseTruncatedError.truncation` (`content-length` with `expected`/`received`, or `chunked`) |
-| `SwitchingProtocolsError` | class | `101 Switching Protocols` received — an upgraded protocol would own the connection |
+| `SwitchingProtocolsError` | class | `101 Switching Protocols` received; an upgraded protocol would own the connection |
 | `TooManyInformationalResponsesError` | class | More than 10 interim (1xx) responses in a row before the final response |
 | `InformationalResponseHookError` | class | The request's `onInformationalResponse` hook threw (hook's error preserved as `cause`) |
 | `ConflictingContentLengthError` | class | `content-length` lines disagreeing on the byte count, or an off-grammar value (RFC 9112 §6.3 rule 4) |
@@ -84,7 +84,7 @@ try {
 | `StartLine` | discriminated union | Parsed request or status start-line |
 | `ParseResponseOptions` | interface | Options for `parseResponse()` (`headerTerminated` skips body framing for HEAD/1xx/204/304 messages) |
 | `ParseResponseResult` | interface | `parseResponse()` result: `response` plus `bytesConsumed` for keep-alive draining |
-| `ContentEncoding` | literal union | `gzip` / `deflate` / `br` — the decodable `content-encoding` values |
+| `ContentEncoding` | literal union | `gzip` / `deflate` / `br`: the decodable `content-encoding` values |
 | `isSupportedContentEncoding()` | function | Whether a `content-encoding` value is decodable here |
 | `DecompressionProvider` | interface | The injected decompression seam: `decompress(data, encoding): Uint8Array` |
 | `isRedirectStatus()` | function | Whether a status triggers redirect handling |
@@ -99,7 +99,7 @@ try {
 ## Connection death: typed errors, never a truncated body
 
 When the transport dies mid-exchange, `request()` classifies the death against
-the response's framing decision (RFC 9112 §6.3) and rejects — it never resolves
+the response's framing decision (RFC 9112 §6.3) and rejects; it never resolves
 a partially-received body:
 
 - **Nothing received, or the header block is incomplete** →
@@ -109,9 +109,9 @@ a partially-received body:
   `HttpNetworkTransaction::ShouldResendRequest`: resend only when no response
   had started). A rejecting `transport.write()` surfaces the same way, with the
   transport's error preserved as `cause`.
-- **Headers complete, framed body short** — fewer body bytes than
+- **Headers complete, framed body short**: fewer body bytes than
   `content-length` promised, or a chunked body without its terminating
-  zero-size chunk — → `ResponseTruncatedError`: `statusCode` plus
+  zero-size chunk → `ResponseTruncatedError`: `statusCode` plus
   `truncation`, either
   `{ framing: "content-length", expected, received }` or
   `{ framing: "chunked" }`. The response had already started, so it must
@@ -121,12 +121,12 @@ a partially-received body:
   `"ResponseTruncatedError"`).
 - **Close-delimited** (no `content-length`, not chunked, and not a
   HEAD/1xx/204/304 response): the close IS the body's end delimiter
-  (RFC 9112 §6.3 item 3), so the response resolves with the buffered bytes —
+  (RFC 9112 §6.3 item 3), so the response resolves with the buffered bytes:
   a complete response, not an error.
 - HEAD, 1xx, 204 and 304 responses resolve at the header terminator
   alone, regardless of the framing headers they carry (RFC 9110 §9.3.3).
 - After any of these failures the connection instance fails further `request()`
-  calls fast with the same closed errors — it never hangs on a dead transport.
+  calls fast with the same closed errors; it never hangs on a dead transport.
 
 ### Interim (1xx) responses and Transfer-Encoding precedence
 
@@ -149,7 +149,7 @@ a partially-received body:
 - **Desynchronising outcomes close the connection**: `SwitchingProtocolsError`,
   `TooManyInformationalResponsesError`, `InformationalResponseHookError`,
   `UnsupportedTransferEncodingError` and `ConflictingContentLengthError` all
-  leave the byte stream at an unknown message boundary — the poisoned
+  leave the byte stream at an unknown message boundary: the poisoned
   exchange's remaining bytes would otherwise be handed to whichever request
   reads next. The connection therefore abandons itself: it goes terminal,
   `closed` with a `desynchronised` close reason carrying the triggering error,
@@ -158,21 +158,21 @@ a partially-received body:
   `desynchronised` reason) without anything being written.
 - **Transfer-Encoding overrides Content-Length** (RFC 9112 §6.3 rule 3): the
   framing classifier and `parseResponse` share ONE decision
-  (`classifyTransferEncoding()`) over ONE joined multi-value extraction —
+  (`classifyTransferEncoding()`) over ONE joined multi-value extraction:
   every `transfer-encoding` header line, comma-joined (RFC 9112 §5.3), so a
   value split or duplicated across lines cannot read differently at each
   stage. A response carrying both headers is framed chunked AND decoded
   chunked. A `transfer-encoding` whose final coding is not `chunked`
   (e.g. `gzip`, or `chunked` applied more than once) rejects with
-  `UnsupportedTransferEncodingError` before any body byte is consumed — never
+  `UnsupportedTransferEncodingError` before any body byte is consumed, never
   silently re-framed as content-length or close-delimited. HEAD/1xx/204/304
   responses are header-terminated, so lying framing headers there (including a
   hostile `transfer-encoding: gzip`) never trigger the rejection.
 - **Conflicting or off-grammar Content-Length is rejected** (RFC 9112 §6.3
   rule 4): both stages run `classifyContentLength()` over every
-  `content-length` line. The value must match `1*DIGIT` exactly —
+  `content-length` line. The value must match `1*DIGIT` exactly;
   `Number()`-style leniency would accept `0x10`, `+5` or `5e0`, so every
-  value is grammar-checked before the lines are compared — and lines whose
+  value is grammar-checked before the lines are compared, and lines whose
   values disagree on one decimal byte count reject with
   `ConflictingContentLengthError`. Duplicates agreeing on
   the same decimal value (`5` and `05`) remain legal, and a value-less
@@ -182,7 +182,7 @@ a partially-received body:
 - **`ConnectionClosedError.bytesReceived` counts only bytes toward the FINAL
   response**: interim responses drained before it are excluded, so `0` still
   means "the final response never started" even when interim traffic had
-  already flowed — the transparent-retry signal stays keyed to the final
+  already flowed; the transparent-retry signal stays keyed to the final
   response's progress.
 
 ## Dependency graph
@@ -199,7 +199,7 @@ the `@browsercore/compression`-backed one; without it an encoded response
 rejects with `ContentEncodingError`). Event emission is composed exclusively
 through the injected `EventProvider` on the `Transport` it consumes, and
 `@browsercore/contracts` supplies the canonical `Clock` injected via
-`Http1Options.clock` (see below) — browsersmith, the composition root,
+`Http1Options.clock` (see below); browsersmith, the composition root,
 provides the runtime backends.
 
 ## Canonical Clock
@@ -230,7 +230,7 @@ and the timers are part of the same injected seam. The default
 | `random` | `nodeRandomSource` | Source of connection-id entropy |
 | `cookieInterceptor` | absent | Cookie-jar seam: `addCookies` runs before each request is serialized, `storeCookies` after each response is parsed; absent means requests pass through unchanged |
 | `decompressionProvider` | absent | Content-encoding backend; absent + encoded response → `ContentEncodingError` |
-| `maxRedirects`, `followRedirects`, `headersEncoder` | — | Declared on the type; no code path reads them |
+| `maxRedirects`, `followRedirects`, `headersEncoder` | absent | Declared on the type; no code path reads them |
 
 http1 never auto-follows redirects: `followRedirects()` is a standalone
 helper (its own `FollowRedirectsOptions.maxRedirects` defaults to 20, with
@@ -258,7 +258,7 @@ Every higher networking layer communicates with the network exclusively through 
 
 ## Contributing
 
-Contributions are welcome: bug reports, reproductions, docs and code alike. Start with [CONTRIBUTING.md](CONTRIBUTING.md); the full guide lives in the [browsersmith repo](https://github.com/jverneuer/browsersmith/blob/main/CONTRIBUTING.md). First timer? Check the [`good first issue`](https://github.com/jverneuer/browsercore-http1/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22) label. Security issues: [SECURITY.md](SECURITY.md), never a public issue.
+Contributions are welcome: bug reports, reproductions, docs and code alike. Start with [CONTRIBUTING.md](CONTRIBUTING.md); the full guide lives in the [browsersmith repo](https://github.com/jverneuer/browsersmith/blob/main/CONTRIBUTING.md). For a first task, check the [`good first issue`](https://github.com/jverneuer/browsercore-http1/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22) label. Security issues: [SECURITY.md](SECURITY.md), never a public issue.
 
 ## License
 
