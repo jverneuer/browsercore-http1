@@ -1,6 +1,6 @@
 {
     "name": "@browsercore/http1",
-    "version": "0.2.9",
+    "version": "0.2.10",
     "description": "HTTP/1.1 client over any duplex byte stream. No knowledge of TLS or TCP — only the protocol.",
     "repository": {
         "type": "git",
@@ -40,11 +40,11 @@
         "lint": "oxlint --type-aware src/"
     },
     "dependencies": {
-        "@browsercore/contracts": "0.2.6",
-        "@browsercore/transport": "0.2.12"
+        "@browsercore/contracts": "0.2.11",
+        "@browsercore/transport": "0.2.13"
     },
     "devDependencies": {
-        "@browsercore/compression": "0.2.0",
+        "@browsercore/compression": "0.2.3",
         "@types/node": "^26.1.2",
         "@vitest/coverage-v8": "^4.1.10",
         "oxlint": "^1.76.0",
