@@ -36,11 +36,12 @@ describe("formatHeaderName", () => {
     });
 
     it("keeps the Chromium client-hint family lowercase in title mode", () => {
-        // Chromium defines every sec-ch-* name in lowercase
-        // (services/network/public/cpp/client_hints.h, kClientHintToNameMap) and
-        // writes request header keys verbatim (net/http/http_request_headers.cc,
-        // ToString), while Sec-Fetch-* is Title-Cased per token
-        // (services/network/sec_header_helpers.cc). Match that split exactly.
+        // Chromium's client-hint names are the lowercase strings in
+        // services/network/public/cpp/client_hints.cc (MakeClientHintToNameMap),
+        // written verbatim by HttpRequestHeaders::ToString()
+        // (net/http/http_request_headers.cc), while Sec-Fetch-* and the standard
+        // headers are Title-Cased (services/network/sec_header_helpers.cc,
+        // net/http/http_request_headers.cc). Match that split exactly.
         expect(formatHeaderName("sec-ch-ua", "title")).toBe("sec-ch-ua");
         expect(formatHeaderName("sec-ch-ua-mobile", "title")).toBe("sec-ch-ua-mobile");
         expect(formatHeaderName("sec-ch-ua-platform", "title")).toBe("sec-ch-ua-platform");

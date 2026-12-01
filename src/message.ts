@@ -204,13 +204,13 @@ export interface ParseResponseOptions {
 /**
  * Client-hint names `title` mode leaves lowercase, matching Chromium.
  *
- * Chromium defines its client-hint names in lowercase
- * (`services/network/public/cpp/client_hints.h`, `kClientHintToNameMap`) and
- * serializes request header keys verbatim (`net/http/http_request_headers.cc`,
- * `HttpRequestHeaders::ToString`), while its standard-header constants are
- * Title-Cased per token (`net/http/http_request_headers.h`) and `Sec-Fetch-*`
- * is Title-Cased per token too (`services/network/sec_header_helpers.cc`).
- * The set holds the three client hints browsercore profiles send.
+ * Chromium's client-hint names are the lowercase strings in
+ * `services/network/public/cpp/client_hints.cc` (`MakeClientHintToNameMap`),
+ * written verbatim by `HttpRequestHeaders::ToString()`
+ * (`net/http/http_request_headers.cc`), while `Sec-Fetch-*` and the standard
+ * headers are Title-Cased (`services/network/sec_header_helpers.cc`,
+ * `net/http/http_request_headers.cc`). All citations are at 140.0.7339.100.
+ * The set holds the three client hints browsercore profiles emit.
  */
 const CLIENT_HINT_LOWERCASE_NAMES: ReadonlySet<string> = new Set([
     "sec-ch-ua",
