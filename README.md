@@ -78,7 +78,7 @@ try {
 | `InformationalResponseHookError` | class | The request's `onInformationalResponse` hook threw (hook's error preserved as `cause`) |
 | `ConflictingContentLengthError` | class | `content-length` lines disagreeing on the byte count, or an off-grammar value (RFC 9112 §6.3 rule 4) |
 | `DecodeError` | class | ASCII decode out-of-bounds guard (carries the `index`) |
-| `formatHeaderName()` | function | Case a header field name per `HeaderCasing` |
+| `formatHeaderName()` | function | Case a header field name per `HeaderCasing`; `title` capitalizes every dash-separated token (`accept-language` → `Accept-Language`) except the lowercase Chromium client-hint family |
 | `HeaderCasing` | literal union | Wire casing of request header names: `lowercase` (default) / `title` / `original` |
 | `Headers` | type alias | Alias of `ParsedHeaders` |
 | `StartLine` | discriminated union | Parsed request or status start-line |
