@@ -22,12 +22,31 @@ describe("formatHeaderName", () => {
         expect(formatHeaderName("X-Custom", "lowercase")).toBe("x-custom");
     });
 
-    it("capitalizes only the first letter in title mode", () => {
+    it("capitalizes the first letter of every dash-separated token in title mode", () => {
         // Real browsers send mixed-case header names over HTTP/1.1; title mode
         // reproduces that surface without requiring callers to pre-case each name.
-        expect(formatHeaderName("content-type", "title")).toBe("Content-type");
-        expect(formatHeaderName("CONTENT-TYPE", "title")).toBe("Content-type");
-        expect(formatHeaderName("uSER-aGENT", "title")).toBe("User-agent");
+        expect(formatHeaderName("content-type", "title")).toBe("Content-Type");
+        expect(formatHeaderName("CONTENT-TYPE", "title")).toBe("Content-Type");
+        expect(formatHeaderName("uSER-aGENT", "title")).toBe("User-Agent");
+        expect(formatHeaderName("upgrade-insecure-requests", "title")).toBe(
+            "Upgrade-Insecure-Requests",
+        );
+        // The x- prefix is its own token, not a special case.
+        expect(formatHeaderName("x-extra", "title")).toBe("X-Extra");
+    });
+
+    it("keeps the Chromium client-hint family lowercase in title mode", () => {
+        // Chromium defines every sec-ch-* name in lowercase
+        // (services/network/public/cpp/client_hints.h, kClientHintToNameMap) and
+        // writes request header keys verbatim (net/http/http_request_headers.cc,
+        // ToString), while Sec-Fetch-* is Title-Cased per token
+        // (services/network/sec_header_helpers.cc). Match that split exactly.
+        expect(formatHeaderName("sec-ch-ua", "title")).toBe("sec-ch-ua");
+        expect(formatHeaderName("sec-ch-ua-mobile", "title")).toBe("sec-ch-ua-mobile");
+        expect(formatHeaderName("sec-ch-ua-platform", "title")).toBe("sec-ch-ua-platform");
+        expect(formatHeaderName("SEC-CH-UA-MOBILE", "title")).toBe("sec-ch-ua-mobile");
+        expect(formatHeaderName("sec-fetch-site", "title")).toBe("Sec-Fetch-Site");
+        expect(formatHeaderName("sec-ch-ua", "lowercase")).toBe("sec-ch-ua");
     });
 
     it("emits the name verbatim in original mode", () => {
@@ -91,8 +110,9 @@ describe("serializeRequest header casing", () => {
     });
 
     it("serializes in title mode for browser impersonation", () => {
-        // Real browsers send Title-Case header names over HTTP/1.1. Title mode
-        // capitalizes the first letter so "content-type" → "Content-type".
+        // Real browsers send Title-Case-per-token header names over HTTP/1.1:
+        // "user-agent" → "User-Agent", matching Chrome's canonical
+        // net::HttpRequestHeaders constants.
         const req = {
             method: "GET" as const,
             url: "/",
@@ -108,7 +128,32 @@ describe("serializeRequest header casing", () => {
         expect(headerLines(text)).toEqual([
             "Host: example.com",
             "Accept: text/html",
-            "User-agent: Mozilla/5.0",
+            "User-Agent: Mozilla/5.0",
+        ]);
+    });
+
+    it("serializes mixed-case tokens and a lowercase client hint on the wire", () => {
+        // One request carrying each shape title mode must reproduce: a
+        // multi-token standard header, a Sec-Fetch-* header, an x- name, and
+        // the lowercase Chromium client-hint family.
+        const req = {
+            method: "GET" as const,
+            url: "/",
+            headers: new Map([
+                ["accept-language", "en-US,en;q=0.9"],
+                ["sec-fetch-site", "none"],
+                ["x-extra", "1"],
+                ["sec-ch-ua", '"Chromium";v="140"'],
+            ]),
+            body: { kind: "empty" as const },
+            headerCasing: "title" as const,
+        };
+        const text = dec(serializeRequest(req));
+        expect(headerLines(text)).toEqual([
+            "Accept-Language: en-US,en;q=0.9",
+            "Sec-Fetch-Site: none",
+            "X-Extra: 1",
+            'sec-ch-ua: "Chromium";v="140"',
         ]);
     });
 
@@ -174,8 +219,8 @@ describe("serializeRequest header casing", () => {
         const bytes = serializeRequest(req);
         const text = dec(bytes);
         expect(headerLines(text)).toEqual([
-            "Content-type: application/json",
-            `Content-length: ${data.length}`,
+            "Content-Type: application/json",
+            `Content-Length: ${data.length}`,
         ]);
         // Body bytes follow the header terminator unchanged.
         expect(bytes.slice(bytes.length - data.length)).toEqual(data);

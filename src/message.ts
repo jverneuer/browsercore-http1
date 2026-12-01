@@ -202,11 +202,36 @@ export interface ParseResponseOptions {
 }
 
 /**
+ * Client-hint names `title` mode leaves lowercase, matching Chromium.
+ *
+ * Chromium defines its client-hint names in lowercase
+ * (`services/network/public/cpp/client_hints.h`, `kClientHintToNameMap`) and
+ * serializes request header keys verbatim (`net/http/http_request_headers.cc`,
+ * `HttpRequestHeaders::ToString`), while its standard-header constants are
+ * Title-Cased per token (`net/http/http_request_headers.h`) and `Sec-Fetch-*`
+ * is Title-Cased per token too (`services/network/sec_header_helpers.cc`).
+ * The set holds the three client hints browsercore profiles send.
+ */
+const CLIENT_HINT_LOWERCASE_NAMES: ReadonlySet<string> = new Set([
+    "sec-ch-ua",
+    "sec-ch-ua-mobile",
+    "sec-ch-ua-platform",
+]);
+
+function capitalizeToken(token: string): string {
+    return token.charAt(0).toUpperCase() + token.slice(1).toLowerCase();
+}
+
+/**
  * Format a header field name according to the requested casing mode.
  *
  * - `lowercase` — RFC 7230 §3.2 convention; matches `node:http` (default).
- * - `title` — first letter capitalized, rest lowercased. Mirrors the mixed-case
- *   header names real browsers emit over HTTP/1.1 (e.g. `Content-Type`).
+ * - `title` — capitalize the first letter of every dash-separated token and
+ *   lowercase the rest of each token, mirroring the mixed-case header names
+ *   real browsers emit over HTTP/1.1 (`Content-Type`, `Accept-Language`,
+ *   `Upgrade-Insecure-Requests`). The Chromium client-hint family
+ *   (`sec-ch-ua`, `sec-ch-ua-mobile`, `sec-ch-ua-platform`) is the documented
+ *   exception and stays lowercase.
  * - `original` — name returned verbatim, exactly as stored by the caller.
  *
  * The `default` arm uses {@link assertNever} so adding a new {@link HeaderCasing}
@@ -216,8 +241,16 @@ export function formatHeaderName(name: string, mode: HeaderCasing = "lowercase")
     switch (mode) {
         case "lowercase":
             return name.toLowerCase();
-        case "title":
-            return name.charAt(0).toUpperCase() + name.slice(1).toLowerCase();
+        case "title": {
+            const lowered = name.toLowerCase();
+            if (CLIENT_HINT_LOWERCASE_NAMES.has(lowered)) {
+                return lowered;
+            }
+            return lowered
+                .split("-")
+                .map((token) => capitalizeToken(token))
+                .join("-");
+        }
         case "original":
             return name;
         default:

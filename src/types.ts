@@ -91,9 +91,12 @@ export type ResponseFraming =
  * {@link serializeRequest}.
  *
  * - `lowercase` — RFC 7230 §3.2 convention; matches `node:http` (default).
- * - `title` — first letter capitalized, rest lowercased. Real browsers send
- *   mixed-case header names over HTTP/1.1 (e.g. `Content-Type`, `User-Agent`);
- *   this mode reproduces that for impersonation.
+ * - `title` — capitalize the first letter of every dash-separated token and
+ *   lowercase the rest of each token. Real browsers send mixed-case header
+ *   names over HTTP/1.1 (e.g. `Content-Type`, `User-Agent`); this mode
+ *   reproduces that per token for impersonation. The Chromium client-hint
+ *   family (`sec-ch-ua`, `sec-ch-ua-mobile`, `sec-ch-ua-platform`) stays
+ *   lowercase, matching what Chromium emits.
  * - `original` — names emitted verbatim, exactly as stored by the caller.
  */
 export type HeaderCasing = "lowercase" | "title" | "original";
